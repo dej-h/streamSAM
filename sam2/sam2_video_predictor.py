@@ -31,6 +31,7 @@ from sam2.utils.misc import concat_points, fill_holes_in_mask_scores
 from sam2.utils.video_stream import (
     FrameLoadingMode,
     FrameSource,
+    LiveVideoFrameSource,
     create_video_frame_source,
     validate_frame_source,
 )
@@ -264,6 +265,27 @@ class SAM2VideoPredictor(SAM2Base):
             self._get_image_feature(inference_state, frame_idx=0, batch_size=1)
             cleanup.pop_all()
             return inference_state
+
+    def init_live_state(
+        self,
+        frame_source: LiveVideoFrameSource,
+        *,
+        offload_state_to_cpu: bool = True,
+        enable_gpu_frame_staging: bool = True,
+        gpu_frame_staging_slots: int = DEFAULT_GPU_STAGING_SLOT_COUNT,
+    ):
+        """Initialize from a source that grows one accepted frame at a time.
+
+        The caller updates the processed frame count before each single-frame
+        propagation. The fixed-length image feature pipeline remains disabled.
+        """
+        return self.init_state(
+            frame_source=frame_source,
+            offload_state_to_cpu=offload_state_to_cpu,
+            frame_loading="lazy",
+            enable_gpu_frame_staging=enable_gpu_frame_staging,
+            gpu_frame_staging_slots=gpu_frame_staging_slots,
+        )
 
     @staticmethod
     def _forward_retention(inference_state) -> ForwardHistoryRetention | None:
@@ -930,6 +952,7 @@ class SAM2VideoPredictor(SAM2Base):
         start_frame_idx: int | None = None,
         max_frame_num_to_track: int | None = None,
         reverse: bool = False,
+        show_progress: bool = True,
     ) -> Generator[VideoFramePrediction, None, None]:
         """Yield each mask before it is committed to temporal memory.
 
@@ -980,7 +1003,9 @@ class SAM2VideoPredictor(SAM2Base):
             )
             processing_order = range(start_frame_idx, end_frame_idx + 1)
 
-        for frame_idx in tqdm(processing_order, desc="propagate in video"):
+        for frame_idx in tqdm(
+            processing_order, desc="propagate in video", disable=not show_progress
+        ):
             if retention is not None:
                 if retention.policy != self._forward_policy(retention.policy.max_objects):
                     raise RuntimeError("memory selector settings changed after retention was configured")
