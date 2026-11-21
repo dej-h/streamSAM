@@ -32,6 +32,7 @@ from sam2.utils.video_stream import (
     FrameLoadingMode,
     FrameSource,
     LiveVideoFrameSource,
+    SequentialMp4FrameSource,
     create_video_frame_source,
     validate_frame_source,
 )
@@ -143,6 +144,7 @@ class SAM2VideoPredictor(SAM2Base):
         gpu_frame_staging_slots: int = DEFAULT_GPU_STAGING_SLOT_COUNT,
         enable_concurrent_image_encoder: bool = False,
         gpu_stage_profiler: GpuStageProfiler | None = None,
+        retain_original_frames: bool = False,
         *,
         frame_source: FrameSource | None = None,
         preserve_first_frame_features: bool = False,
@@ -151,15 +153,23 @@ class SAM2VideoPredictor(SAM2Base):
 
         Once exclusive input validation succeeds, the predictor owns the source
         and closes it on initialization failure or ``close_video_source``.
-        Caller-owned backing storage must outlive the source.
+        Caller-owned backing storage must outlive the source. Set
+        ``retain_original_frames`` for an ordered annotation pass on a lazy MP4.
+        The caller must consume one original for each prediction.
         """
         if (video_path is None) == (frame_source is None):
             raise ValueError("provide exactly one of video_path and frame_source")
+        if retain_original_frames and (
+            enable_concurrent_image_encoder or frame_source is not None
+        ):
+            raise ValueError(
+                "retaining original frames requires a video path and sequential image encoding"
+            )
         inference_state = {"frame_source": frame_source}
         with contextlib.ExitStack() as cleanup:
             cleanup.callback(self.close_video_source, inference_state)
             compute_device = self.device  # device of the model
-            if frame_loading == "lazy":
+            if frame_loading == "lazy" and not isinstance(frame_source, LiveVideoFrameSource):
                 offload_video_to_cpu = True
             if frame_source is None:
                 assert video_path is not None
@@ -170,6 +180,7 @@ class SAM2VideoPredictor(SAM2Base):
                     loading_mode=frame_loading,
                     buffer_capacity=frame_buffer_size,
                     async_loading_frames=async_loading_frames,
+                    retain_original_frames=retain_original_frames,
                     compute_device=compute_device,
                 )
             inference_state["frame_source"] = frame_source
@@ -354,6 +365,19 @@ class SAM2VideoPredictor(SAM2Base):
         retention.last_committed_frame = frame_idx
         retention.maximum_non_conditioning_frames = max(
             retention.maximum_non_conditioning_frames, len(inference_state["output_dict"]["non_cond_frame_outputs"]))
+
+    def start_sequential_annotation(
+        self, inference_state: dict[str, object]
+    ) -> SequentialMp4FrameSource:
+        """Prepare the shared decoder for an annotation pass starting at frame zero."""
+        frame_source = inference_state.get("frame_source")
+        if not isinstance(frame_source, SequentialMp4FrameSource):
+            raise ValueError("sequential annotation requires a lazy video source")
+        frame_stager = inference_state.get("frame_stager")
+        if isinstance(frame_stager, GpuFrameStager):
+            frame_stager.restart_forward_prefetch()
+        frame_source.rewind_original_frames()
+        return frame_source
 
     def close_video_source(self, inference_state) -> None:
         """Attempt every cleanup, even if an earlier CUDA cleanup fails."""
