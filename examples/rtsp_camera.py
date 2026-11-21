@@ -24,7 +24,7 @@ from sam2.utils.rtsp_stream import (
     RtspFrameReader,
     RtspReaderStats,
 )
-from sam2.utils.video_stream import LiveResolutionChanged
+from sam2.utils.video_stream import LiveFrameDeviceChanged, LiveResolutionChanged
 
 
 def parse_arguments(argv: Sequence[str] | None = None) -> argparse.Namespace:
@@ -41,14 +41,18 @@ def parse_arguments(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--mask-directory", type=Path)
     parser.add_argument("--queue-capacity", type=int, default=4)
     parser.add_argument(
+        "--decoder", choices=("auto", "cuda", "cpu"), default="auto",
+        help="Prefer CUDA automatically, require CUDA, or use software decoding",
+    )
+    parser.add_argument(
         "--open-timeout-seconds",
         type=float,
-        help="Override the OpenCV connection-open timeout in seconds",
+        help="Override the connection-open timeout in seconds",
     )
     parser.add_argument(
         "--read-timeout-seconds",
         type=float,
-        help="Override the OpenCV decoder-read timeout in seconds",
+        help="Override the decoder-read timeout in seconds",
     )
     parser.add_argument(
         "--reconnect-attempts",
@@ -96,6 +100,8 @@ def report_frame(
                 "presentation_time_seconds": result.presentation_time_seconds,
                 "receive_to_mask_ms": round(result.receive_to_mask_seconds * 1000, 1),
                 "foreground_pixels": int(result.masks[0].sum()),
+                "decoder_backend": reader_stats.decoder_backend,
+                "decoder_fallback_reason": reader_stats.fallback_reason,
                 "reader_decoded_frames": reader_stats.decoded_frames,
                 "reader_dropped_frames": reader_stats.dropped_frames,
                 "retained_outputs": retained_outputs,
@@ -125,6 +131,8 @@ def main(argv: Sequence[str] | None = None) -> None:
                 with RtspFrameReader(
                     arguments.url,
                     capacity=arguments.queue_capacity,
+                    decoder=arguments.decoder,
+                    inference_device=predictor.device,
                     open_timeout_seconds=arguments.open_timeout_seconds,
                     read_timeout_seconds=arguments.read_timeout_seconds,
                 ) as reader:
@@ -137,7 +145,7 @@ def main(argv: Sequence[str] | None = None) -> None:
                                 raise RuntimeError(
                                     "cannot reconnect without a foreground mask"
                                 )
-                            height, width = first_frame.bgr.shape[:2]
+                            height, width = first_frame.dimensions
                             mask = (
                                 last_mask
                                 if last_mask.shape == (height, width)
@@ -174,7 +182,7 @@ def main(argv: Sequence[str] | None = None) -> None:
                             frame = reader.read()
                             result = session.track(frame)
                 return
-            except (RtspDisconnected, LiveResolutionChanged) as error:
+            except (RtspDisconnected, LiveFrameDeviceChanged, LiveResolutionChanged) as error:
                 delay_seconds = reconnects.next_delay_seconds(
                     epoch_processed_frames=processed_total > processed_before_epoch
                 )

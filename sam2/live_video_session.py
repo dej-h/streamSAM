@@ -11,7 +11,8 @@ from typing import TypedDict, cast
 import numpy as np
 from numpy.typing import NDArray
 import torch
-from sam2.live_frame import CapturedFrame
+
+from sam2.live_frame import LiveFrame
 from sam2.sam2_video_predictor import (
     CommittedVideoFrame,
     FrameOutput,
@@ -100,7 +101,7 @@ class LiveVideoSession:
     def __init__(
         self,
         predictor: SAM2VideoPredictor,
-        first_frame: CapturedFrame,
+        first_frame: LiveFrame,
         *,
         offload_state_to_cpu: bool = True,
         enable_gpu_frame_staging: bool = True,
@@ -108,7 +109,7 @@ class LiveVideoSession:
     ) -> None:
         self._predictor = predictor
         self._frame_source = LiveVideoFrameSource(
-            first_frame.bgr, image_size=predictor.image_size
+            first_frame.pixels, image_size=predictor.image_size
         )
         # The predictor stores inference state in a heterogeneous dictionary.
         # The live session types describe the fields it reads and updates.
@@ -129,7 +130,7 @@ class LiveVideoSession:
                 self._frame_source.close()
             raise
         self._state = cast(_LiveInferenceState, state)
-        self._current_frame: CapturedFrame | None = first_frame
+        self._current_frame: LiveFrame | None = first_frame
         self._prompted = False
         self._next_frame = 0
         self._pending: _PendingFrame | None = None
@@ -169,7 +170,7 @@ class LiveVideoSession:
         frame = self._require_unprompted()
         coords, labels = _prompt_arrays(points, labels)
         if mask is not None and (
-            mask.dtype != np.bool_ or mask.shape != frame.bgr.shape[:2]
+            mask.dtype != np.bool_ or mask.shape != frame.dimensions
         ):
             raise ValueError("mask must be boolean and match the first frame dimensions")
         try:
@@ -202,18 +203,18 @@ class LiveVideoSession:
         self._prompted = True
         return self._commit_current()
 
-    def submit_frame(self, frame: CapturedFrame) -> None:
+    def submit_frame(self, frame: LiveFrame) -> None:
         """Supply the next frame to a caller that advances through predict()."""
         previous = self._require_open()
         if self._next_frame < self._state["num_frames"]:
             raise RuntimeError("commit the current live frame before submitting another")
         if frame.decoded_sequence <= previous.decoded_sequence:
             raise ValueError("decoded frame sequence must increase")
-        frame_idx = self._frame_source.append_bgr_frame(frame.bgr)
+        frame_idx = self._frame_source.append_frame(frame.pixels)
         self._state["num_frames"] = frame_idx + 1
         self._current_frame = frame
 
-    def predict(self, frame: CapturedFrame | None = None) -> LiveFramePrediction:
+    def predict(self, frame: LiveFrame | None = None) -> LiveFramePrediction:
         """Return one candidate, including native logits for a tracked frame.
 
         Call without a frame for the seeded first frame or a submitted frame.
@@ -262,7 +263,7 @@ class LiveVideoSession:
             source=source,
         )
 
-    def track(self, frame: CapturedFrame) -> LiveMaskResult:
+    def track(self, frame: LiveFrame) -> LiveMaskResult:
         """Track and commit the next received frame."""
         self.submit_frame(frame)
         return self._commit_current()
@@ -277,12 +278,16 @@ class LiveVideoSession:
     def close(self) -> None:
         if self._current_frame is None:
             return
-        self._current_frame = None
+        frame, self._current_frame = self._current_frame, None
         pending, self._pending = self._pending, None
         try:
             if pending is not None:
                 pending.iterator.close()
+            # Retain the decoder surface until queued preprocessing has finished.
+            if self._frame_source.device.type == "cuda":
+                torch.cuda.current_stream(self._frame_source.device).synchronize()
         finally:
+            del frame
             try:
                 self._predictor.close_video_source(self._state)
             finally:
@@ -354,13 +359,13 @@ class LiveVideoSession:
             masks=masks,
         )
 
-    def _require_open(self) -> CapturedFrame:
+    def _require_open(self) -> LiveFrame:
         frame = self._current_frame
         if frame is None:
             raise RuntimeError("live video session is closed")
         return frame
 
-    def _require_unprompted(self) -> CapturedFrame:
+    def _require_unprompted(self) -> LiveFrame:
         frame = self._require_open()
         if self._prompted:
             raise RuntimeError("live video session already has its initial prompt")
@@ -370,7 +375,7 @@ class LiveVideoSession:
 class LivePromptPreview:
     """Compute independent prompt revisions on one frozen frame."""
 
-    def __init__(self, predictor: SAM2VideoPredictor, frame: CapturedFrame) -> None:
+    def __init__(self, predictor: SAM2VideoPredictor, frame: LiveFrame) -> None:
         self._session = LiveVideoSession(
             predictor, frame, _preserve_first_frame_features=True
         )
@@ -390,7 +395,7 @@ class LivePromptPreview:
         predictor = session._predictor
         predictor.reset_state(session._state)
         if not len(coords):
-            return np.zeros(frame.bgr.shape[:2], dtype=np.bool_)
+            return np.zeros(frame.dimensions, dtype=np.bool_)
         _, _, logits = predictor.add_new_points_or_box(
             inference_state=session._state, frame_idx=0, obj_id=obj_id,
             points=coords, labels=labels, tracking_projection=True,

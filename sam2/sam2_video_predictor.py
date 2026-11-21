@@ -288,9 +288,12 @@ class SAM2VideoPredictor(SAM2Base):
         """
         return self.init_state(
             frame_source=frame_source,
+            offload_video_to_cpu=frame_source.device.type == "cpu",
             offload_state_to_cpu=offload_state_to_cpu,
             frame_loading="lazy",
-            enable_gpu_frame_staging=enable_gpu_frame_staging,
+            enable_gpu_frame_staging=(
+                enable_gpu_frame_staging and frame_source.device.type == "cpu"
+            ),
             gpu_frame_staging_slots=gpu_frame_staging_slots,
             preserve_first_frame_features=preserve_first_frame_features,
         )
