@@ -71,6 +71,9 @@ streamSAM keeps the existing `sam2` API and checkpoint format. In an existing
 SAM 2 application, enable lazy loading when initializing the predictor state:
 
 ```python
+from sam2.build_sam import build_sam2_video_predictor
+
+predictor = build_sam2_video_predictor("edgetam.yaml", "checkpoints/edgetam.pt")
 state = predictor.init_state(
     video_path="examples/01_dog.mp4",
     frame_loading="lazy",
@@ -85,11 +88,11 @@ prompt handling and bounded video output together.
 
 ## Tested model integrations
 
-| Model | Tested integration | Result |
-| --- | --- | --- |
-| EdgeTAM | Bundled demo and streaming benchmark | 1,000 frames processed at 24.49 FPS |
-| SAM 2 Tiny | Lazy video loading and MP4 output | 24/24 FP32 masks matched Meta. 24 output frames. |
-| SAM 2.1 Tiny | Lazy video loading and MP4 output | 24/24 FP32 masks matched Meta. 24 output frames. |
+| Model | Config | Checkpoint | Tested workflows |
+| --- | --- | --- | --- |
+| EdgeTAM | `edgetam.yaml` | `checkpoints/edgetam.pt` (bundled) | Gradio demo, Python video tracking, MP4 overlay output |
+| SAM 2 Tiny | `configs/sam2/sam2_hiera_t.yaml` | [sam2_hiera_tiny.pt](https://dl.fbaipublicfiles.com/segment_anything_2/072824/sam2_hiera_tiny.pt) | Python video tracking, MP4 overlay output |
+| SAM 2.1 Tiny | `configs/sam2.1/sam2.1_hiera_t.yaml` | [sam2.1_hiera_tiny.pt](https://dl.fbaipublicfiles.com/segment_anything_2/092824/sam2.1_hiera_tiny.pt) | Python video tracking, MP4 overlay output |
 
 [EdgeTAM benchmark](benchmarks/README.md#published-comparison) ·
 [SAM 2 test setup, BF16 results, and reproduction](docs/SAM2_MODEL_COMPATIBILITY.md)
