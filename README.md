@@ -3,6 +3,7 @@
 Track longer videos with SAM 2 without loading every frame into memory first.
 
 [Quick start](#quick-start) · [Python API](#python-api) ·
+[Tested integrations](#tested-model-integrations) ·
 [How it works](#how-it-works) · [Benchmark guide](benchmarks/README.md)
 
 https://github.com/user-attachments/assets/887fefa0-2245-440e-8012-15dd3cb26fb5
@@ -82,11 +83,16 @@ usual. When finished, call `predictor.close_video_source(state)` to release
 the frame source and staging workers. The [Gradio app](gradio_app.py) shows
 prompt handling and bounded video output together.
 
-The bundled demo uses EdgeTAM. The finite-video path has also been tested with
-Meta SAM 2 Tiny and SAM 2.1 Tiny. The
-[model compatibility report](docs/SAM2_MODEL_COMPATIBILITY.md) records the
-tested checkpoints, FP32 mask parity, and BF16 differences. Other SAM 2
-checkpoints have yet to be tested directly.
+## Tested model integrations
+
+| Model | Tested integration | Result |
+| --- | --- | --- |
+| EdgeTAM | Bundled demo and streaming benchmark | 1,000 frames processed at 24.49 FPS |
+| SAM 2 Tiny | Lazy video loading and MP4 output | 24/24 FP32 masks matched Meta. 24 output frames. |
+| SAM 2.1 Tiny | Lazy video loading and MP4 output | 24/24 FP32 masks matched Meta. 24 output frames. |
+
+[EdgeTAM benchmark](benchmarks/README.md#published-comparison) ·
+[SAM 2 test setup, BF16 results, and reproduction](docs/SAM2_MODEL_COMPATIBILITY.md)
 
 ## How it works
 
