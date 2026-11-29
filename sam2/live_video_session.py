@@ -40,11 +40,11 @@ class _PendingFrame:
 
 
 def _prompt_arrays(
-    points: NDArray[np.float32], labels: NDArray[np.int32] | None,
+    points: NDArray[np.float32], labels: NDArray[np.int32] | None, *, allow_empty: bool = False,
 ) -> tuple[NDArray[np.float32], NDArray[np.int32]]:
     coords = np.asarray(points, dtype=np.float32)
-    if coords.ndim != 2 or coords.shape[1] != 2 or not len(coords):
-        raise ValueError("points must have shape (N, 2) with at least one point")
+    if coords.ndim != 2 or coords.shape[1] != 2 or (not allow_empty and not len(coords)):
+        raise ValueError("points must have shape (N, 2) and contain a point when prompting")
     if not np.isfinite(coords).all():
         raise ValueError("points must contain finite coordinates")
     if labels is None:
@@ -81,6 +81,7 @@ class LiveVideoSession:
         *,
         offload_state_to_cpu: bool = True,
         enable_gpu_frame_staging: bool = True,
+        _preserve_first_frame_features: bool = False,
     ) -> None:
         self._predictor = predictor
         self._frame_source = LiveVideoFrameSource(
@@ -95,6 +96,7 @@ class LiveVideoSession:
                 self._frame_source,
                 offload_state_to_cpu=offload_state_to_cpu,
                 enable_gpu_frame_staging=enable_gpu_frame_staging,
+                preserve_first_frame_features=_preserve_first_frame_features,
             )
             predictor.enable_forward_history(state, max_objects=1)
         except BaseException:
@@ -310,3 +312,50 @@ class LiveVideoSession:
         if self._prompted:
             raise RuntimeError("live video session already has its initial prompt")
         return frame
+
+
+
+class LivePromptPreview:
+    """Compute independent prompt revisions on one frozen frame."""
+
+    def __init__(self, predictor: SAM2VideoPredictor, frame: CapturedFrame) -> None:
+        self._session = LiveVideoSession(
+            predictor, frame, _preserve_first_frame_features=True
+        )
+
+    @torch.inference_mode()
+    def preview_points(
+        self,
+        points: NDArray[np.float32],
+        *,
+        labels: NDArray[np.int32] | None = None,
+        obj_id: int = 1,
+    ) -> NDArray[np.bool_]:
+        """Return a full-resolution mask for the complete revised point list."""
+        session = self._session
+        frame = session._require_open()
+        coords, labels = _prompt_arrays(points, labels, allow_empty=True)
+        predictor = session._predictor
+        predictor.reset_state(session._state)
+        if not len(coords):
+            return np.zeros(frame.bgr.shape[:2], dtype=np.bool_)
+        _, _, logits = predictor.add_new_points_or_box(
+            inference_state=session._state, frame_idx=0, obj_id=obj_id,
+            points=coords, labels=labels, tracking_projection=True,
+        )
+        return (logits[0, 0] > 0).cpu().numpy()
+
+    def close(self) -> None:
+        """Release the frozen frame and cached image features."""
+        self._session.close()
+
+    def __enter__(self) -> LivePromptPreview:
+        return self
+
+    def __exit__(
+        self,
+        exception_type: type[BaseException] | None,
+        exception: BaseException | None,
+        traceback: TracebackType | None,
+    ) -> None:
+        self.close()

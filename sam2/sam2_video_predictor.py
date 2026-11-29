@@ -145,6 +145,7 @@ class SAM2VideoPredictor(SAM2Base):
         gpu_stage_profiler: GpuStageProfiler | None = None,
         *,
         frame_source: FrameSource | None = None,
+        preserve_first_frame_features: bool = False,
     ):
         """Initialize from exactly one video path or normalized frame source.
 
@@ -262,7 +263,12 @@ class SAM2VideoPredictor(SAM2Base):
                 else 0
             )
             # Warm up the visual backbone and cache the image feature on frame 0
-            self._get_image_feature(inference_state, frame_idx=0, batch_size=1)
+            if preserve_first_frame_features:
+                self._get_image_feature(
+                    inference_state, frame_idx=0, batch_size=1, preserve_compiled_outputs=True
+                )
+            else:
+                self._get_image_feature(inference_state, frame_idx=0, batch_size=1)
             cleanup.pop_all()
             return inference_state
 
@@ -273,6 +279,7 @@ class SAM2VideoPredictor(SAM2Base):
         offload_state_to_cpu: bool = True,
         enable_gpu_frame_staging: bool = True,
         gpu_frame_staging_slots: int = DEFAULT_GPU_STAGING_SLOT_COUNT,
+        preserve_first_frame_features: bool = False,
     ):
         """Initialize from a source that grows one accepted frame at a time.
 
@@ -285,6 +292,7 @@ class SAM2VideoPredictor(SAM2Base):
             frame_loading="lazy",
             enable_gpu_frame_staging=enable_gpu_frame_staging,
             gpu_frame_staging_slots=gpu_frame_staging_slots,
+            preserve_first_frame_features=preserve_first_frame_features,
         )
 
     @staticmethod
@@ -436,8 +444,14 @@ class SAM2VideoPredictor(SAM2Base):
         clear_old_points=True,
         normalize_coords=True,
         box=None,
+        *,
+        tracking_projection: bool = False,
     ):
-        """Add new points to a frame."""
+        """Add new points to a frame.
+
+        A frozen-frame preview can request the same final projection used by
+        tracking while keeping the prompt output out of temporal memory.
+        """
         self._validate_forward_prompt(inference_state, frame_idx, obj_id)
         obj_idx = self._obj_id_to_idx(inference_state, obj_id)
         point_inputs_per_frame = inference_state["point_inputs_per_obj"][obj_idx]
@@ -563,10 +577,11 @@ class SAM2VideoPredictor(SAM2Base):
             frame_idx,
             is_cond=is_cond,
             run_mem_encoder=False,
-            consolidate_at_video_res=True,
+            consolidate_at_video_res=not tracking_projection,
         )
+        projected_key = "pred_masks" if tracking_projection else "pred_masks_video_res"
         _, video_res_masks = self._get_orig_video_res_output(
-            inference_state, consolidated_out["pred_masks_video_res"]
+            inference_state, consolidated_out[projected_key]
         )
         return frame_idx, obj_ids, video_res_masks
 
@@ -1397,7 +1412,9 @@ class SAM2VideoPredictor(SAM2Base):
         inference_state["tracking_has_started"] = False
         inference_state["frames_already_tracked"].clear()
 
-    def _get_image_feature(self, inference_state, frame_idx, batch_size):
+    def _get_image_feature(
+        self, inference_state, frame_idx, batch_size, *, preserve_compiled_outputs: bool = False
+    ):
         """Compute the image features on a given frame."""
         # Look up in the cache first
         image, backbone_out = inference_state["cached_features"].get(
@@ -1423,7 +1440,7 @@ class SAM2VideoPredictor(SAM2Base):
                 )
                 with profile_context:
                     encoded_feature = self._encode_image_feature(
-                        inference_state, frame_idx
+                        inference_state, frame_idx, preserve_compiled_outputs=preserve_compiled_outputs
                     )
             image = encoded_feature.image
             backbone_out = encoded_feature.backbone_out
