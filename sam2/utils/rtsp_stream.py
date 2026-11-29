@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import math
 import time
 from collections import deque
@@ -250,9 +251,9 @@ class RtspFrameReader:
             if self._capture_factory is None and _is_transport_error(error):
                 self._finish((RtspDisconnected, f"{failure} ({type(error).__name__})"))
                 return
-            _remove_credentials_from_exception(error, self._url)
+            public_error = _redact_worker_error(error, self._url)
             with self._condition:
-                self._error = error
+                self._error = public_error
                 self._disconnected = True
                 self._condition.notify_all()
 
@@ -326,15 +327,21 @@ def _is_transport_error(error: BaseException) -> bool:
         error,
         (ConnectionError, TimeoutError, av.error.EOFError,
          av.error.ExitError, av.error.HTTPNotFoundError),
+    ) or (
+        isinstance(error, OSError)
+        and error.errno in (errno.ENETDOWN, errno.ENETUNREACH, errno.EHOSTUNREACH, errno.ENOTCONN)
     )
 
 
-def _remove_credentials_from_exception(error: BaseException, url: str) -> None:
-    """Remove the camera URL's user name and password from an exception chain."""
+def _redact_worker_error(error: BaseException, url: str) -> BaseException:
+    """Keep decoder diagnostics while removing camera credentials."""
+
     parts = urlsplit(url)
     safe_url = parts._replace(netloc=parts.netloc.rpartition("@")[2]).geturl()
 
     def scrub(value: object) -> object:
+        if isinstance(value, tuple):
+            return tuple(scrub(item) for item in value)
         if not isinstance(value, str):
             return value
         value = value.replace(url, safe_url)
@@ -342,19 +349,32 @@ def _remove_credentials_from_exception(error: BaseException, url: str) -> None:
             value = value.replace(parts.password, "***")
         return value
 
-    seen: set[int] = set()
-    current: BaseException | None = error
-    while current is not None and id(current) not in seen:
-        seen.add(id(current))
-        try:
-            current.args = tuple(scrub(argument) for argument in current.args)
-            if isinstance(current, OSError):
-                current.strerror = scrub(current.strerror)
-                current.filename = scrub(current.filename)
-                current.filename2 = scrub(current.filename2)
-            elif isinstance(current, cv2.error):
-                for field in ("msg", "err", "file", "func"):
-                    setattr(current, field, scrub(getattr(current, field, None)))
-        except (AttributeError, TypeError):
-            pass
-        current = current.__cause__ or current.__context__
+    seen: dict[int, BaseException] = {}
+
+    def redact(original: BaseException) -> BaseException:
+        if id(original) in seen:
+            return seen[id(original)]
+        args = tuple(scrub(argument) for argument in original.args)
+        if isinstance(original, av.error.FFmpegError):
+            # PyAV's filename and log are read-only and separate from args.
+            # Recreate the typed error so those attributes are sanitized too.
+            public = type(original)(*args).with_traceback(original.__traceback__)
+        else:
+            public = original
+            try:
+                public.args = args
+                if isinstance(public, OSError):
+                    public.strerror = scrub(public.strerror)
+                    public.filename = scrub(public.filename)
+                    public.filename2 = scrub(public.filename2)
+            except (AttributeError, TypeError):
+                pass
+        seen[id(original)] = public
+        if original.__cause__ is not None:
+            public.__cause__ = redact(original.__cause__)
+        if original.__context__ is not None:
+            public.__context__ = redact(original.__context__)
+        public.__suppress_context__ = original.__suppress_context__
+        return public
+
+    return redact(error)

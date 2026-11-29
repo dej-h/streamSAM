@@ -3,16 +3,19 @@
 from __future__ import annotations
 
 import argparse
+import errno
 from contextlib import closing
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
 import av
 from av import VideoFrame
 import torch
 
 from sam2.utils.rtsp_decoder import RtspDecoderUnavailable, decode_rtsp
+from sam2.utils.rtsp_stream import RtspDisconnected, RtspFrameReader, RtspReaderError
 from sam2.utils.video_preprocessing import normalize_video_frame
 from sam2.utils.video_stream import LiveVideoFrameSource
 
@@ -123,6 +126,38 @@ def check_cuda_parity(video: Path, count: int) -> float:
     return maximum_difference
 
 
+
+def check_transport_errors() -> None:
+    camera_url = "rtsp://camera:fixture-password@fixture/live"
+    decoder = "sam2.utils.rtsp_stream.decode_rtsp"
+    for code in (errno.ENETUNREACH, errno.EHOSTUNREACH):
+        with patch(decoder, side_effect=av.error.OSError(code, "unreachable", camera_url)):
+            with RtspFrameReader(camera_url, decoder="cpu") as reader:
+                try:
+                    reader.read(timeout_seconds=1)
+                except RtspDisconnected:
+                    pass
+                else:
+                    raise AssertionError("an unreachable route did not end the epoch")
+
+    unauthorized = av.error.HTTPUnauthorizedError(
+        401, "unauthorized", camera_url,
+        (16, "rtsp", f"authorization failed for {camera_url}"),
+    )
+    with patch(decoder, side_effect=unauthorized):
+        with RtspFrameReader(camera_url, decoder="cpu") as reader:
+            try:
+                reader.read(timeout_seconds=1)
+            except RtspReaderError as error:
+                cause = error.__cause__
+                assert isinstance(cause, av.error.HTTPUnauthorizedError)
+                diagnostics = f"{cause} {cause.filename} {cause.log} {cause.args}"
+                assert "fixture-password" not in diagnostics
+                assert "rtsp://fixture/live" in diagnostics
+            else:
+                raise AssertionError("a decoder authorization failure was hidden")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--video", type=Path, required=True)
@@ -135,8 +170,9 @@ def main() -> None:
     with torch.inference_mode():
         check_color_range()
         check_cpu_selection(args.video)
+        check_transport_errors()
         result: dict[str, str | bool | int | float] = {
-            "status": "passed", "cpu_selection": True, "color_range": True
+            "status": "passed", "cpu_selection": True, "color_range": True, "transport_errors": True
         }
         if args.require_cuda:
             result["cuda_frames"] = args.frame_count
