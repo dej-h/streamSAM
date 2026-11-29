@@ -1,4 +1,7 @@
-"""Check latest-frame delivery and disconnects with the real OpenCV decoder."""
+"""Check latest-frame delivery, disconnects, and decoder errors.
+
+The reader runs against the real OpenCV decoder on a prerecorded video.
+"""
 
 from __future__ import annotations
 
@@ -11,7 +14,55 @@ from typing import Sequence
 import cv2
 import numpy as np
 
-from sam2.utils.rtsp_stream import RtspDisconnected, RtspFrameReader
+from sam2.utils.rtsp_stream import (
+    ReconnectBudget,
+    RtspDisconnected,
+    RtspFrameReader,
+    RtspReaderError,
+)
+
+
+class _UnopenedCapture:
+    def isOpened(self) -> bool:
+        return False
+
+    def read(self) -> tuple[bool, np.ndarray]:
+        raise AssertionError("reader read from a capture that did not open")
+
+    def get(self, _property_id: int) -> float:
+        return 0.0
+
+    def release(self) -> None:
+        pass
+
+
+class _GrayCapture(_UnopenedCapture):
+    def isOpened(self) -> bool:
+        return True
+
+    def read(self) -> tuple[bool, np.ndarray]:
+        return True, np.zeros((4, 4), dtype=np.uint8)
+
+
+def check_reconnect_budget() -> None:
+    budget = ReconnectBudget(2)
+    delays = [
+        budget.next_delay_seconds(epoch_processed_frames=False),
+        budget.next_delay_seconds(epoch_processed_frames=False),
+        budget.next_delay_seconds(epoch_processed_frames=False),
+    ]
+    if delays != [1, 2, None]:
+        raise AssertionError(f"reconnect budget did not stop an outage: {delays}")
+    budget = ReconnectBudget(2)
+    for _ in range(10):
+        if budget.next_delay_seconds(epoch_processed_frames=True) != 1:
+            raise AssertionError("a healthy epoch did not reset the reconnect budget")
+    budget = ReconnectBudget(5)
+    delays = [budget.next_delay_seconds(epoch_processed_frames=False) for _ in range(5)]
+    if delays != [1, 2, 4, 8, 8]:
+        raise AssertionError(f"reconnect backoff changed: {delays}")
+    if ReconnectBudget(0).next_delay_seconds(epoch_processed_frames=True) is not None:
+        raise AssertionError("zero reconnect attempts allowed a reconnect")
 
 
 def parse_arguments(argv: Sequence[str] | None = None) -> argparse.Namespace:
@@ -67,8 +118,19 @@ def main(argv: Sequence[str] | None = None) -> None:
         else:
             raise AssertionError("reader hid the end of the camera epoch")
 
+    with RtspFrameReader(
+        "rtsp://fixture/live",
+        capture_factory=lambda _url, _backend, _params: _UnopenedCapture(),
+    ) as reader:
+        try:
+            reader.read(timeout_seconds=1.0)
+        except RtspDisconnected:
+            pass
+        else:
+            raise AssertionError("reader hid a failed stream open")
+
     def fail_open(url: str, _backend: int, _params: list[int]) -> cv2.VideoCapture:
-        raise RuntimeError(f"decoder failed to open {url}")
+        raise TypeError(f"capture factory rejected {url}")
 
     with RtspFrameReader(
         "rtsp://camera:secret@fixture/live", capture_factory=fail_open
@@ -76,10 +138,27 @@ def main(argv: Sequence[str] | None = None) -> None:
         try:
             reader.read(timeout_seconds=1.0)
         except RtspDisconnected as error:
-            if "secret" in str(error) or error.__cause__ is not None:
-                raise AssertionError("RTSP error exposed its camera URL") from error
+            raise AssertionError("reader reported a worker error as a disconnect") from error
+        except RtspReaderError as error:
+            cause = error.__cause__
+            if not isinstance(cause, TypeError):
+                raise AssertionError("reader dropped the worker exception") from error
+            if "secret" in f"{error} {cause}" or "fixture/live" not in str(cause):
+                raise AssertionError("worker exception kept the camera password") from error
         else:
             raise AssertionError("reader hid its decoder error")
+
+    with RtspFrameReader(
+        "rtsp://fixture/live",
+        capture_factory=lambda _url, _backend, _params: _GrayCapture(),
+    ) as reader:
+        try:
+            reader.read(timeout_seconds=1.0)
+        except RtspReaderError as error:
+            if not isinstance(error.__cause__, ValueError):
+                raise AssertionError("reader dropped the frame-format error") from error
+        else:
+            raise AssertionError("reader accepted a non-BGR frame")
 
     configured_parameters: list[int] = []
 
@@ -106,6 +185,7 @@ def main(argv: Sequence[str] | None = None) -> None:
             raise AssertionError("reader accepted a timeout that converts to zero")
     except ValueError:
         pass
+    check_reconnect_budget()
     print(
         json.dumps(
             {

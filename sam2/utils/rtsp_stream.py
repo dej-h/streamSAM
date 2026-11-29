@@ -22,6 +22,15 @@ class RtspDisconnected(ConnectionError):
     """The current camera epoch ended or could not be opened."""
 
 
+class RtspReaderError(RuntimeError):
+    """The decoder worker stopped on an error that a reconnect cannot fix.
+
+    The worker's exception is the ``__cause__``. Its message shows the camera
+    URL without user name and password, and any other copy of the password is
+    masked.
+    """
+
+
 @dataclass(frozen=True)
 class RtspReaderStats:
     capacity: int
@@ -47,12 +56,37 @@ CaptureFactory = Callable[[str, int, list[int]], VideoCaptureLike]
 _MAX_OPENCV_TIMEOUT_SECONDS = (2**31 - 1) / 1000
 
 
+class ReconnectBudget:
+    """Limit consecutive reconnects that end before processing a frame.
+
+    An epoch that processes at least one frame resets the count, so the limit
+    and the backoff apply to each outage rather than to the process lifetime.
+    """
+
+    def __init__(self, attempts: int) -> None:
+        if attempts < 0:
+            raise ValueError("reconnect attempts must not be negative")
+        self._attempts = attempts
+        self._consecutive = 0
+
+    def next_delay_seconds(self, *, epoch_processed_frames: bool) -> int | None:
+        """Return the wait before the next reconnect, or ``None`` to stop."""
+        if epoch_processed_frames:
+            self._consecutive = 0
+        if self._consecutive >= self._attempts:
+            return None
+        self._consecutive += 1
+        return 2 ** min(self._consecutive - 1, 3)
+
+
 class RtspFrameReader:
     """Decode RTSP in the background and return the newest available frame.
 
-    This reader ends an epoch on a failed open or read. Callers start a new
-    reader and predictor session after a disconnect, so temporal state is never
-    silently carried across a camera gap.
+    This reader ends an epoch on a failed open or read and then raises
+    ``RtspDisconnected``. Callers start a new reader and predictor session after
+    a disconnect, so temporal state is never silently carried across a camera
+    gap. Any other decoder-worker error raises ``RtspReaderError``, which a
+    reconnect does not fix.
 
     Decoder timeouts use OpenCV's defaults unless explicitly overridden.
     ``read()`` waits for a frame or decoder termination; an optional caller
@@ -89,6 +123,7 @@ class RtspFrameReader:
         self._disconnected = False
         self._closed = False
         self._failure: str | None = None
+        self._error: BaseException | None = None
         self._worker = Thread(
             target=self._decode_loop, name="sam2-rtsp-reader", daemon=True
         )
@@ -106,6 +141,11 @@ class RtspFrameReader:
             while not self._frames:
                 if self._closed:
                     raise RuntimeError("RTSP reader is closed")
+                if self._error is not None:
+                    raise RtspReaderError(
+                        "RTSP decoder worker failed with "
+                        f"{type(self._error).__name__}"
+                    ) from self._error
                 if self._failure is not None:
                     raise RtspDisconnected(self._failure) from None
                 if self._disconnected:
@@ -154,7 +194,6 @@ class RtspFrameReader:
 
     def _decode_loop(self) -> None:
         capture: VideoCaptureLike | None = None
-        failure = "RTSP stream could not be opened"
         try:
             parameters: list[int] = []
             if self._open_timeout_seconds is not None:
@@ -177,8 +216,11 @@ class RtspFrameReader:
                 parameters,
             )
             if not capture.isOpened():
-                raise RtspDisconnected(failure)
-            failure = "RTSP decoder failed"
+                with self._condition:
+                    self._failure = "RTSP stream could not be opened"
+                    self._disconnected = True
+                    self._condition.notify_all()
+                return
             while True:
                 with self._condition:
                     if self._closed:
@@ -209,9 +251,10 @@ class RtspFrameReader:
                     self._frames.append(frame)
                     self._maximum_depth = max(self._maximum_depth, len(self._frames))
                     self._condition.notify_all()
-        except BaseException:
+        except BaseException as error:
+            _remove_credentials_from_exception(error, self._url)
             with self._condition:
-                self._failure = failure
+                self._error = error
                 self._disconnected = True
                 self._condition.notify_all()
         finally:
@@ -228,3 +271,30 @@ class RtspFrameReader:
         if not math.isfinite(fps) or fps <= 0 or not math.isfinite(pts):
             return None
         return pts / fps
+
+
+def _remove_credentials_from_exception(error: BaseException, url: str) -> None:
+    """Remove the camera URL's user name and password from an exception chain."""
+    parts = urlsplit(url)
+    safe_url = parts._replace(netloc=parts.netloc.rpartition("@")[2]).geturl()
+
+    def scrub(value: object) -> object:
+        if not isinstance(value, str):
+            return value
+        value = value.replace(url, safe_url)
+        if parts.password:
+            value = value.replace(parts.password, "***")
+        return value
+
+    seen: set[int] = set()
+    current: BaseException | None = error
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        try:
+            current.args = tuple(scrub(argument) for argument in current.args)
+            if isinstance(current, OSError):
+                current.filename = scrub(current.filename)
+                current.filename2 = scrub(current.filename2)
+        except (AttributeError, TypeError):
+            pass
+        current = current.__cause__ or current.__context__

@@ -18,7 +18,12 @@ import torch
 from sam2.build_sam import build_sam2_video_predictor
 from sam2.live_video_session import LiveMaskResult, LiveVideoSession
 from sam2.utils.mask_prompts import sample_mask_interior_points
-from sam2.utils.rtsp_stream import RtspDisconnected, RtspFrameReader, RtspReaderStats
+from sam2.utils.rtsp_stream import (
+    ReconnectBudget,
+    RtspDisconnected,
+    RtspFrameReader,
+    RtspReaderStats,
+)
 from sam2.utils.video_stream import LiveResolutionChanged
 
 
@@ -45,7 +50,12 @@ def parse_arguments(argv: Sequence[str] | None = None) -> argparse.Namespace:
         type=float,
         help="Override the OpenCV decoder-read timeout in seconds",
     )
-    parser.add_argument("--reconnect-attempts", type=int, default=0)
+    parser.add_argument(
+        "--reconnect-attempts",
+        type=int,
+        default=0,
+        help="Consecutive reconnects allowed without a processed frame",
+    )
     parser.add_argument(
         "--reconnect-points",
         type=int,
@@ -106,9 +116,11 @@ def main(argv: Sequence[str] | None = None) -> None:
         )
     processed_total = 0
     epoch = 0
+    reconnects = ReconnectBudget(arguments.reconnect_attempts)
     last_mask: NDArray[np.bool_] | None = None
     with torch.inference_mode(), torch.autocast("cuda", dtype=torch.bfloat16):
         while arguments.max_frames is None or processed_total < arguments.max_frames:
+            processed_before_epoch = processed_total
             try:
                 with RtspFrameReader(
                     arguments.url,
@@ -163,10 +175,12 @@ def main(argv: Sequence[str] | None = None) -> None:
                             result = session.track(frame)
                 return
             except (RtspDisconnected, LiveResolutionChanged) as error:
-                if epoch >= arguments.reconnect_attempts:
+                delay_seconds = reconnects.next_delay_seconds(
+                    epoch_processed_frames=processed_total > processed_before_epoch
+                )
+                if delay_seconds is None:
                     raise
                 epoch += 1
-                delay_seconds = 2 ** min(epoch - 1, 3)
                 print(
                     json.dumps(
                         {

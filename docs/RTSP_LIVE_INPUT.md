@@ -27,8 +27,15 @@ The example accepts `--reconnect-attempts N`. On a disconnect, read timeout, or
 resolution change, it closes the current session, opens a new reader, and
 prompts the first frame of a new epoch from the last nonempty segmentation.
 The initial `--point` is used only before any frames have been processed. It
-does not carry temporal state across a gap. Retries use a capped delay of 1,
-2, 4, then 8 seconds. The default is zero retries.
+does not carry temporal state across a gap.
+
+`N` limits consecutive reconnects that end before a frame is processed. An
+epoch that processes a frame resets the count, so each outage gets the full
+budget and a camera that drops occasionally keeps running. Within one outage,
+retries wait 1, 2, 4, then 8 seconds, and later retries keep the 8-second
+delay. The default is zero retries. `ReconnectBudget` in
+`sam2/utils/rtsp_stream.py` implements this policy for applications that run
+their own reconnect loop.
 
 Reconnect prompts contain up to 64 positive points; `--reconnect-points N`
 sets that budget. Points are drawn from the interior of each connected mask
@@ -59,6 +66,14 @@ set a separate caller deadline with `reader.read(timeout_seconds=...)`.
 Closing the reader waits for an in-progress decoder operation to finish under
 the backend's timeout policy. Streams with long keyframe intervals may need a
 larger timeout when joining between keyframes.
+
+`reader.read()` raises `RtspDisconnected` when the stream does not open or a
+decoder read fails. These are the errors the example retries. Any other error
+on the decoder thread, such as a capture constructor that rejects its arguments
+or a decoder that returns non-BGR frames, raises `RtspReaderError` instead.
+Reconnecting does not fix those, so the example stops. The original exception
+is the `__cause__`. Its message shows the camera URL without user name and
+password, and any other copy of the password is masked.
 
 For an application that supplies its own prompt or mask consumer, pass frames
 from the RTSP reader to the live session.
@@ -124,8 +139,9 @@ after a native resolution change. Use fixed-resolution feeds with those builds.
 The contract checks compare 200 live-fed EdgeTAM masks with finite-video masks
 in FP32, with exact equality. Retained outputs stayed at 16. A 48-frame replay
 with memory stride 4 also matched exactly and retained at most 22 outputs.
-The reader check verifies bounded queue depth, drop accounting, and disconnect
-reporting against a prerecorded video. A local MediaMTX RTSP replay produced
+The reader check verifies bounded queue depth, drop accounting, disconnect
+reporting, and decoder-error reporting against a prerecorded video. It also
+checks the per-outage reconnect budget and backoff. A local MediaMTX RTSP replay produced
 24 masks and PNGs while the decoder dropped stale frames. A controlled
 publisher stop and restart produced 26 masks across two epochs, with the second
 epoch starting at processed index zero. These checks do not establish an

@@ -107,7 +107,9 @@ uv run --group benchmark python3 -m benchmarks.tests.live_video_contract_checks 
 ## RTSP reader and reconnect checks
 
 The reader check uses a prerecorded file as its decoder fixture to exercise queue
-bounds, frame drops and timeout defaults. The
+bounds, frame drops and timeout defaults. It also checks that decoder-thread
+errors keep their cause without the camera credentials, and that the reconnect
+budget resets after an epoch processes a frame. The
 [RTSP live input guide](../docs/RTSP_LIVE_INPUT.md) has the camera example and
 current scope.
 
