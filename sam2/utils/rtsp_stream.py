@@ -147,7 +147,7 @@ class RtspFrameReader:
         self._maximum_depth = 0
         self._disconnected = False
         self._closed = False
-        self._failure: RtspDisconnected | RtspDecoderUnavailable | None = None
+        self._failure: tuple[type[RtspDisconnected] | type[RtspDecoderUnavailable], str] | None = None
         self._error: BaseException | None = None
         self._decoder_backend: DecoderBackend | None = None
         self._fallback_reason: str | None = None
@@ -174,7 +174,8 @@ class RtspFrameReader:
                         f"{type(self._error).__name__}"
                     ) from self._error
                 if self._failure is not None:
-                    raise self._failure from None
+                    error_type, reason = self._failure
+                    raise error_type(reason) from None
                 if self._disconnected:
                     raise RtspDisconnected("RTSP stream disconnected")
                 remaining = None if deadline is None else deadline - time.monotonic()
@@ -246,23 +247,29 @@ class RtspFrameReader:
         except StopIteration:
             self._finish()
         except (RtspDisconnected, RtspDecoderUnavailable) as error:
-            self._finish(error)
-        except (ConnectionError, TimeoutError, av.error.ExitError) as error:
-            self._finish(RtspDisconnected(f"{failure} ({type(error).__name__})"))
+            self._finish((type(error), str(error)))
         except BaseException as error:
+            if self._capture_factory is None and _is_transport_error(error):
+                self._finish((RtspDisconnected, f"{failure} ({type(error).__name__})"))
+                return
             _remove_credentials_from_exception(error, self._url)
             with self._condition:
                 self._error = error
                 self._disconnected = True
                 self._condition.notify_all()
 
-    def _finish(self, failure: RtspDisconnected | RtspDecoderUnavailable | None = None) -> None:
+    def _finish(
+        self,
+        failure: tuple[type[RtspDisconnected] | type[RtspDecoderUnavailable], str] | None = None,
+    ) -> None:
         with self._condition:
             self._failure = failure
             self._disconnected = True
             self._condition.notify_all()
 
-    def _iter_frames(self) -> Generator[tuple[LiveFrame, DecoderBackend, str | None], None, None]:
+    def _iter_frames(
+        self,
+    ) -> Generator[tuple[LiveFrame, DecoderBackend, str | None], None, None]:
         factory = self._capture_factory
         if factory is None:
             with closing(decode_rtsp(
@@ -273,7 +280,8 @@ class RtspFrameReader:
                 read_timeout_seconds=self._read_timeout_seconds,
             )) as frames:
                 for index, (pixels, backend, reason) in enumerate(frames):
-                    yield CapturedVideoFrame(pixels, index, time.monotonic(), pixels.time), backend, reason
+                    frame = CapturedVideoFrame(pixels, index, time.monotonic(), pixels.time)
+                    yield frame, backend, reason
             return
 
         parameters: list[int] = []
@@ -311,6 +319,17 @@ class RtspFrameReader:
         if not math.isfinite(fps) or fps <= 0 or not math.isfinite(pts):
             return None
         return pts / fps
+
+
+def _is_transport_error(error: BaseException) -> bool:
+    # An RTSP path can report 404 while its publisher is offline. FFmpeg
+    # reports an interrupted open or read as ExitError on some builds.
+    return isinstance(
+        error,
+        (ConnectionError, TimeoutError, av.error.EOFError,
+         av.error.ExitError, av.error.HTTPNotFoundError),
+    )
+
 
 def _remove_credentials_from_exception(error: BaseException, url: str) -> None:
     """Remove the camera URL's user name and password from an exception chain."""
