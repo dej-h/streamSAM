@@ -10,6 +10,7 @@ from typing import TypedDict, cast
 
 import numpy as np
 from numpy.typing import NDArray
+import torch
 from sam2.live_frame import CapturedFrame
 from sam2.sam2_video_predictor import (
     CommittedVideoFrame,
