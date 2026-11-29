@@ -360,9 +360,9 @@ class SAM2VideoPredictor(SAM2Base):
         with contextlib.ExitStack() as cleanup:
             # Register in reverse dependency order: stop feature production,
             # release its active lease, then close staging and CPU decoding.
-            frame_source = inference_state.get("frame_source")
-            if isinstance(frame_source, FrameSource):
-                cleanup.callback(frame_source.close)
+            close_frame_source = getattr(inference_state.get("frame_source"), "close", None)
+            if callable(close_frame_source):
+                cleanup.callback(close_frame_source)
             frame_stager = inference_state.get("frame_stager")
             if isinstance(frame_stager, GpuFrameStager):
                 cleanup.callback(frame_stager.close)

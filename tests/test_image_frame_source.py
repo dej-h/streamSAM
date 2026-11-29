@@ -20,7 +20,7 @@ from sam2.sam2_video_predictor import SAM2VideoPredictor
 from sam2.utils.gpu_frame_stager import GpuFrameStager
 from sam2.utils.misc import _load_img_as_tensor
 from sam2.utils.video_stream import (
-    EagerFrameSource, SequentialImageDirectoryFrameSource, SequentialImageFrameSource,
+    EagerFrameSource, FrameSourceMetadata, SequentialImageDirectoryFrameSource, SequentialImageFrameSource,
 )
 
 
@@ -208,6 +208,18 @@ class ImageSourceTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 predictor.init_state(frame_source=supplied)
             self.assertTrue(supplied.stats().closed)
+
+    def test_metadata_lookup_failure_closes_supplied_source(self) -> None:
+        class FailingMetadataSource(EagerFrameSource):
+            @property
+            def metadata(self) -> FrameSourceMetadata:
+                raise RuntimeError("metadata unavailable")
+
+        metadata = self.source().metadata
+        source = FailingMetadataSource([torch.zeros(3, 8, 8)] * metadata.frame_count, metadata)
+        with self.assertRaisesRegex(RuntimeError, "metadata unavailable"):
+            InitHarness().init_state(frame_source=source)
+        self.assertTrue(source.stats().closed)
 
     def test_device_lookup_failure_closes_supplied_source(self) -> None:
         class BrokenDevice(InitHarness):
