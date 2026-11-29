@@ -1118,11 +1118,14 @@ class SAM2VideoPredictor(SAM2Base):
                 raise TypeError("pending frame has invalid object-score logits")
             exposed_score = None
             if expose_geometry:
-                exposed_score = _store_inference_tensor(
-                    object_score_logits, inference_state["storage_device"]
-                )
-                if exposed_score is object_score_logits:
-                    exposed_score = exposed_score.clone()
+                if memory_already_encoded:
+                    exposed_score = object_score_logits.clone()
+                else:
+                    exposed_score = _store_inference_tensor(
+                        object_score_logits, inference_state["storage_device"]
+                    )
+                    if exposed_score is object_score_logits:
+                        exposed_score = exposed_score.clone()
             prediction = VideoFramePrediction(
                 frame_idx=frame_idx,
                 object_ids=object_ids,
