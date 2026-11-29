@@ -1116,6 +1116,13 @@ class SAM2VideoPredictor(SAM2Base):
             object_score_logits = current_out["object_score_logits"]
             if not isinstance(object_score_logits, torch.Tensor):
                 raise TypeError("pending frame has invalid object-score logits")
+            exposed_score = None
+            if expose_geometry:
+                exposed_score = _store_inference_tensor(
+                    object_score_logits, inference_state["storage_device"]
+                )
+                if exposed_score is object_score_logits:
+                    exposed_score = exposed_score.clone()
             prediction = VideoFramePrediction(
                 frame_idx=frame_idx,
                 object_ids=object_ids,
@@ -1126,7 +1133,7 @@ class SAM2VideoPredictor(SAM2Base):
                     if expose_geometry and pred_masks_high_res is not None
                     else None
                 ),
-                object_score_logits=object_score_logits.clone() if expose_geometry else None,
+                object_score_logits=exposed_score,
             )
             try:
                 yield prediction
