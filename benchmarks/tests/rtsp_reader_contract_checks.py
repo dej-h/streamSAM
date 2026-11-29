@@ -160,6 +160,22 @@ def main(argv: Sequence[str] | None = None) -> None:
         else:
             raise AssertionError("reader accepted a non-BGR frame")
 
+    def fail_with_os_error(url: str, _backend: int, _params: list[int]) -> cv2.VideoCapture:
+        raise OSError(22, f"capture rejected {url}", url)
+
+    with RtspFrameReader(
+        "rtsp://camera:secret@fixture/live", capture_factory=fail_with_os_error
+    ) as reader:
+        try:
+            reader.read(timeout_seconds=1.0)
+        except RtspReaderError as error:
+            cause = error.__cause__
+            assert isinstance(cause, OSError)
+            assert "secret" not in f"{cause.args} {cause.filename} {cause.strerror}"
+            assert "fixture/live" in str(cause)
+        else:
+            raise AssertionError("reader hid its structured decoder error")
+
     configured_parameters: list[int] = []
 
     def open_with_override(

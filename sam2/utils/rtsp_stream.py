@@ -293,6 +293,7 @@ def _remove_credentials_from_exception(error: BaseException, url: str) -> None:
         try:
             current.args = tuple(scrub(argument) for argument in current.args)
             if isinstance(current, OSError):
+                current.strerror = scrub(current.strerror)
                 current.filename = scrub(current.filename)
                 current.filename2 = scrub(current.filename2)
         except (AttributeError, TypeError):
