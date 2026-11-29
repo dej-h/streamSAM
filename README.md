@@ -3,6 +3,7 @@
 Track longer videos with SAM 2 without loading every frame into memory first.
 
 [Quick start](#quick-start) · [Python API](#python-api) ·
+[Tested integrations](#tested-model-integrations) ·
 [How it works](#how-it-works) · [Benchmark guide](benchmarks/README.md)
 
 https://github.com/user-attachments/assets/887fefa0-2245-440e-8012-15dd3cb26fb5
@@ -70,6 +71,9 @@ streamSAM keeps the existing `sam2` API and checkpoint format. In an existing
 SAM 2 application, enable lazy loading when initializing the predictor state:
 
 ```python
+from sam2.build_sam import build_sam2_video_predictor
+
+predictor = build_sam2_video_predictor("edgetam.yaml", "checkpoints/edgetam.pt")
 state = predictor.init_state(
     video_path="examples/01_dog.mp4",
     frame_loading="lazy",
@@ -82,9 +86,16 @@ usual. When finished, call `predictor.close_video_source(state)` to release
 the frame source and staging workers. The [Gradio app](gradio_app.py) shows
 prompt handling and bounded video output together.
 
-EdgeTAM is the currently verified model. The adapter boundaries are intended
-to support other SAM 2-family models, but compatibility with those models has
-not been validated yet.
+## Tested model integrations
+
+| Model | Config | Checkpoint | Tested workflows |
+| --- | --- | --- | --- |
+| EdgeTAM | `edgetam.yaml` | `checkpoints/edgetam.pt` (bundled) | Gradio demo, Python video tracking, MP4 overlay output |
+| SAM 2 Tiny | `configs/sam2/sam2_hiera_t.yaml` | [sam2_hiera_tiny.pt](https://dl.fbaipublicfiles.com/segment_anything_2/072824/sam2_hiera_tiny.pt) | Python video tracking, MP4 overlay output |
+| SAM 2.1 Tiny | `configs/sam2.1/sam2.1_hiera_t.yaml` | [sam2.1_hiera_tiny.pt](https://dl.fbaipublicfiles.com/segment_anything_2/092824/sam2.1_hiera_tiny.pt) | Python video tracking, MP4 overlay output |
+
+[EdgeTAM benchmark](benchmarks/README.md#published-comparison) ·
+[SAM 2 test setup, BF16 results, and reproduction](docs/SAM2_MODEL_COMPATIBILITY.md)
 
 ## How it works
 
