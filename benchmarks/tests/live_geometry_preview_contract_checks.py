@@ -9,6 +9,7 @@ from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING
 from unittest.mock import patch
+from weakref import ref
 
 import cv2
 import numpy as np
@@ -96,6 +97,7 @@ def verify_live(predictor: SAM2VideoPredictor, video: Path, reference_path: Path
                 assert prediction.source.presentation_time_seconds == frame.presentation_time_seconds
                 assert torch.equal(prediction.mask_logits.cpu(), reference[f"{name}_{index}_prediction"])
                 assert prediction.object_score_logits is not None
+                assert prediction.object_score_logits.device.type == "cpu"
                 assert torch.equal(prediction.object_score_logits.cpu(), reference[f"{name}_{index}_score"])
                 if index:
                     assert prediction.memory_mask_logits is not None
@@ -225,8 +227,13 @@ def verify_live(predictor: SAM2VideoPredictor, video: Path, reference_path: Path
 
     with LiveVideoSession(predictor, frames[0]) as session:
         session.prompt_points(POINTS, labels=LABELS)
-        session.predict(frames[1])
+        delivered_frame = replace(frames[1])
+        held_frame = ref(delivered_frame)
+        session.predict(delivered_frame)
+        del delivered_frame
+        assert held_frame() is not None
         session.close()
+        assert held_frame() is None
         assert session.retained_output_count == 0
         try:
             session.commit()
