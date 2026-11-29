@@ -1490,9 +1490,8 @@ class SAM2VideoPredictor(SAM2Base):
                 )
             backbone_out = self.forward_image(image)
             if preserve_compiled_outputs:
-                # torch.compile may use CUDAGraph output buffers that are overwritten
-                # by the next invocation. Concurrent prefetch keeps the current frame's
-                # features live, so publish independently owned tensors instead.
+                # Concurrent prefetch and frozen previews can outlive the next
+                # encoder call, which may overwrite compiled CUDA graph buffers.
                 backbone_out = {
                     "backbone_fpn": [
                         tensor.clone() for tensor in backbone_out["backbone_fpn"]

@@ -29,7 +29,6 @@ class _StoredOutputs(TypedDict):
 class _LiveInferenceState(TypedDict):
     num_frames: int
     output_dict: _StoredOutputs
-    output_dict_per_obj: dict[int, _StoredOutputs]
     cached_features: dict[int, object]
     constants: dict[str, object]
 
@@ -313,7 +312,6 @@ class LiveVideoSession:
         if self._prompted:
             raise RuntimeError("live video session already has its initial prompt")
         return frame
-
 
 
 class LivePromptPreview:

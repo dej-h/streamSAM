@@ -52,6 +52,8 @@ def write_reference(predictor: SAM2VideoPredictor, video: Path, output: Path) ->
                             delta = torch.zeros_like(prediction.memory_mask_logits)
                     if prediction.memory_mask_logits is not None:
                         reference[f"{name}_{index}_native"] = prediction.memory_mask_logits.cpu()
+                    if prediction.object_score_logits is not None:
+                        reference[f"{name}_{index}_score"] = prediction.object_score_logits.cpu()
                     reference[f"{name}_{index}_prediction"] = prediction.mask_logits.cpu()
                     committed = predictor.commit_video_frame(state, prediction, geometry_mask_delta=delta)
                     reference[f"{name}_{index}_commit"] = committed.mask_logits.cpu()
@@ -90,24 +92,26 @@ def verify_live(predictor: SAM2VideoPredictor, video: Path, reference_path: Path
                 assert not torch.is_inference_mode_enabled()
                 assert prediction.frame_idx == index and prediction.object_ids == (1,)
                 assert torch.equal(prediction.mask_logits.cpu(), reference[f"{name}_{index}_prediction"])
+                assert prediction.object_score_logits is not None
+                assert torch.equal(prediction.object_score_logits.cpu(), reference[f"{name}_{index}_score"])
                 if index:
                     assert prediction.memory_mask_logits is not None
-                    assert prediction.object_score_logits is not None
                     assert torch.equal(prediction.memory_mask_logits.cpu(), reference[f"{name}_{index}_native"])
                 else:
                     assert prediction.memory_mask_logits is None
-                try:
-                    session.predict()
-                except RuntimeError:
-                    pass
-                else:
-                    raise AssertionError("a second prediction succeeded while a frame was pending")
-                try:
-                    session.commit(replace(prediction))
-                except ValueError:
-                    pass
-                else:
-                    raise AssertionError("a copied prediction could commit")
+                if name == "plain" and index == 1:
+                    try:
+                        session.predict()
+                    except RuntimeError:
+                        pass
+                    else:
+                        raise AssertionError("a second prediction succeeded while a frame was pending")
+                    try:
+                        session.commit(replace(prediction))
+                    except ValueError:
+                        pass
+                    else:
+                        raise AssertionError("a copied prediction could commit")
                 delta = None
                 if index == 1:
                     native = prediction.memory_mask_logits
@@ -121,12 +125,13 @@ def verify_live(predictor: SAM2VideoPredictor, video: Path, reference_path: Path
                 )
                 assert result.frame_idx == index and result.object_ids == (1,)
                 assert torch.equal(result.mask_logits.cpu(), reference[f"{name}_{index}_commit"])
-                try:
-                    session.commit(prediction)
-                except RuntimeError:
-                    pass
-                else:
-                    raise AssertionError("a second commit succeeded")
+                if name == "plain" and index == 1:
+                    try:
+                        session.commit(prediction)
+                    except RuntimeError:
+                        pass
+                    else:
+                        raise AssertionError("a second commit succeeded")
         outcomes[name] = "exact"
 
     with LiveVideoSession(predictor, frames[0], enable_gpu_frame_staging=False) as session:

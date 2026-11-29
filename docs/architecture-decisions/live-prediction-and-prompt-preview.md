@@ -53,10 +53,9 @@ The run starts with its own state and uses the same pixels, model, and precision
 A new frozen frame starts a new preview cache. The picker client owns displayed
 revision order and approval.
 
-The coupled caller supplies frames in its chosen order and keeps the RGB-D
-observation paired with the candidate. PR #4's RTSP reader retains its latest-frame
-queue, reconnect budgets, and terminal-error reporting. Camera input, the
-phone protocol, and picker UI changes are separate work.
+The coupled caller supplies frames in order and keeps the RGB-D observation
+paired with the candidate. An RTSP reader can supply frames to the same session.
+The reader handles its own latest-frame queue, reconnects, and decoder errors.
 
 ## Acceptance criteria
 
@@ -89,14 +88,3 @@ flowchart TB
     class Memory success
     classDef success fill:#d3f9d8,stroke:#2f9e44,color:#1a3620
 ```
-
-## Delivery
-
-PR #3 owns the shared predictor, live frame transaction, and prompt preview.
-PR #4 inherits that contract and keeps the camera lifecycle verified. PR #5
-inherits both and combines the current RTSP outage handling with its decode
-optimizations. Preserve the existing PRs and refresh the stack above current
-`main`. Publish each reviewed head with a recovery ref and exact branch lease.
-After delivery review, merge #3 and then #4 into `main`, checking the final
-head, base, and repository requirements at each merge. Refresh #5 against the
-merged stack and leave it open for its optimization review.
