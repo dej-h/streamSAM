@@ -91,6 +91,9 @@ def verify_live(predictor: SAM2VideoPredictor, video: Path, reference_path: Path
                 prediction = session.predict(frame if index == 1 else None)
                 assert not torch.is_inference_mode_enabled()
                 assert prediction.frame_idx == index and prediction.object_ids == (1,)
+                assert prediction.source.decoded_sequence == frame.decoded_sequence
+                assert prediction.source.received_at_monotonic == frame.received_at_monotonic
+                assert prediction.source.presentation_time_seconds == frame.presentation_time_seconds
                 assert torch.equal(prediction.mask_logits.cpu(), reference[f"{name}_{index}_prediction"])
                 assert prediction.object_score_logits is not None
                 assert torch.equal(prediction.object_score_logits.cpu(), reference[f"{name}_{index}_score"])
@@ -124,6 +127,7 @@ def verify_live(predictor: SAM2VideoPredictor, video: Path, reference_path: Path
                     prediction if index != 2 else None, geometry_mask_delta=delta
                 )
                 assert result.frame_idx == index and result.object_ids == (1,)
+                assert result.source == prediction.source
                 assert torch.equal(result.mask_logits.cpu(), reference[f"{name}_{index}_commit"])
                 if name == "plain" and index == 1:
                     try:

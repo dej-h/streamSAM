@@ -33,7 +33,7 @@ class _LiveInferenceState(TypedDict):
     constants: dict[str, object]
 
 
-@dataclass(frozen=True)
+@dataclass
 class _PendingFrame:
     iterator: Generator[VideoFramePrediction, None, None]
     prediction: VideoFramePrediction
@@ -63,6 +63,29 @@ class LiveMaskResult:
     receive_to_mask_seconds: float
     object_ids: tuple[int, ...]
     masks: NDArray[np.bool_]
+
+
+@dataclass(frozen=True)
+class LiveFrameReceipt:
+    """Source identity and timing for a frame accepted by the live session."""
+
+    decoded_sequence: int
+    received_at_monotonic: float
+    presentation_time_seconds: float | None
+
+
+@dataclass(frozen=True, kw_only=True)
+class LiveFramePrediction(VideoFramePrediction):
+    """A live candidate with both its model index and its source identity."""
+
+    source: LiveFrameReceipt
+
+
+@dataclass(frozen=True, kw_only=True)
+class LiveCommittedFrame(CommittedVideoFrame):
+    """Committed live logits and the source identity of their candidate."""
+
+    source: LiveFrameReceipt
 
 
 class LiveVideoSession:
@@ -190,7 +213,7 @@ class LiveVideoSession:
         self._state["num_frames"] = frame_idx + 1
         self._current_frame = frame
 
-    def predict(self, frame: CapturedFrame | None = None) -> VideoFramePrediction:
+    def predict(self, frame: CapturedFrame | None = None) -> LiveFramePrediction:
         """Return one candidate, including native logits for a tracked frame.
 
         Call without a frame for the seeded first frame or a submitted frame.
@@ -198,32 +221,46 @@ class LiveVideoSession:
         """
         if frame is not None:
             self.submit_frame(frame)
-        return self._predict_current(expose_geometry=True)
+        current_frame = self._require_open()
+        pending = self._predict_current(expose_geometry=True)
+        prediction = pending.prediction
+        candidate = LiveFramePrediction(
+            frame_idx=prediction.frame_idx,
+            object_ids=prediction.object_ids,
+            mask_logits=prediction.mask_logits,
+            _commit_token=prediction._commit_token,
+            memory_mask_logits=prediction.memory_mask_logits,
+            object_score_logits=prediction.object_score_logits,
+            source=LiveFrameReceipt(
+                decoded_sequence=current_frame.decoded_sequence,
+                received_at_monotonic=current_frame.received_at_monotonic,
+                presentation_time_seconds=current_frame.presentation_time_seconds,
+            ),
+        )
+        pending.prediction = candidate
+        return candidate
 
     def commit(
         self,
-        prediction: VideoFramePrediction | None = None,
+        prediction: LiveFramePrediction | None = None,
         *,
         geometry_mask_delta: torch.Tensor | None = None,
-    ) -> CommittedVideoFrame:
+    ) -> LiveCommittedFrame:
         """Commit the pending candidate with an optional native memory delta."""
         self._require_open()
         pending = self._pending
-        if pending is None:
+        if pending is None or not isinstance(pending.prediction, LiveFramePrediction):
             raise RuntimeError("no live frame is awaiting commit")
         if prediction is not None and prediction is not pending.prediction:
             raise ValueError("prediction does not match the pending live frame")
-        try:
-            result = self._predictor.commit_video_frame(
-                self._state, pending.prediction, geometry_mask_delta=geometry_mask_delta,
-            )
-        except BaseException:
-            self.close()
-            raise
-        self._pending = None
-        self._next_frame += 1
-        pending.iterator.close()
-        return result
+        source = pending.prediction.source
+        committed = self._commit_pending(pending, geometry_mask_delta=geometry_mask_delta)
+        return LiveCommittedFrame(
+            frame_idx=committed.frame_idx,
+            object_ids=committed.object_ids,
+            mask_logits=committed.mask_logits,
+            source=source,
+        )
 
     def track(self, frame: CapturedFrame) -> LiveMaskResult:
         """Track and commit the next received frame."""
@@ -264,7 +301,7 @@ class LiveVideoSession:
     ) -> None:
         self.close()
 
-    def _predict_current(self, *, expose_geometry: bool) -> VideoFramePrediction:
+    def _predict_current(self, *, expose_geometry: bool) -> _PendingFrame:
         self._require_open()
         if self._pending is not None:
             raise RuntimeError("commit the pending live frame before predicting again")
@@ -284,13 +321,29 @@ class LiveVideoSession:
             finally:
                 self.close()
             raise
-        self._pending = _PendingFrame(iterator, prediction)
-        return prediction
+        pending = _PendingFrame(iterator, prediction)
+        self._pending = pending
+        return pending
+
+    def _commit_pending(
+        self, pending: _PendingFrame, *, geometry_mask_delta: torch.Tensor | None = None,
+    ) -> CommittedVideoFrame:
+        try:
+            result = self._predictor.commit_video_frame(
+                self._state, pending.prediction, geometry_mask_delta=geometry_mask_delta,
+            )
+        except BaseException:
+            self.close()
+            raise
+        self._pending = None
+        self._next_frame += 1
+        pending.iterator.close()
+        return result
 
     def _commit_current(self) -> LiveMaskResult:
         frame = self._require_open()
-        prediction = self._predict_current(expose_geometry=False)
-        committed = self.commit(prediction)
+        pending = self._predict_current(expose_geometry=False)
+        committed = self._commit_pending(pending)
         masks = (committed.mask_logits > 0).squeeze(1).to(device="cpu").numpy().copy()
         return LiveMaskResult(
             processed_index=committed.frame_idx,
