@@ -176,6 +176,24 @@ def main(argv: Sequence[str] | None = None) -> None:
         else:
             raise AssertionError("reader hid its structured decoder error")
 
+    def fail_with_cv_error(url: str, _backend: int, _params: list[int]) -> cv2.VideoCapture:
+        error = cv2.error(f"capture rejected {url}")
+        error.msg = error.err = f"failed to read {url}"
+        raise error
+
+    with RtspFrameReader(
+        "rtsp://camera:secret@fixture/live", capture_factory=fail_with_cv_error
+    ) as reader:
+        try:
+            reader.read(timeout_seconds=1.0)
+        except RtspReaderError as error:
+            cause = error.__cause__
+            assert isinstance(cause, cv2.error)
+            assert "secret" not in f"{cause.args} {cause.msg} {cause.err}"
+            assert "fixture/live" in cause.msg
+        else:
+            raise AssertionError("reader hid its OpenCV decoder error")
+
     configured_parameters: list[int] = []
 
     def open_with_override(

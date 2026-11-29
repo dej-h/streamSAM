@@ -296,6 +296,9 @@ def _remove_credentials_from_exception(error: BaseException, url: str) -> None:
                 current.strerror = scrub(current.strerror)
                 current.filename = scrub(current.filename)
                 current.filename2 = scrub(current.filename2)
+            elif isinstance(current, cv2.error):
+                for field in ("msg", "err", "file", "func"):
+                    setattr(current, field, scrub(getattr(current, field, None)))
         except (AttributeError, TypeError):
             pass
         current = current.__cause__ or current.__context__
