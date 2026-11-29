@@ -54,7 +54,9 @@ def write_reference(predictor: SAM2VideoPredictor, video: Path, output: Path) ->
                     if prediction.memory_mask_logits is not None:
                         reference[f"{name}_{index}_native"] = prediction.memory_mask_logits.cpu()
                     if prediction.object_score_logits is not None:
-                        reference[f"{name}_{index}_score"] = prediction.object_score_logits.cpu()
+                        score = prediction.object_score_logits
+                        reference[f"{name}_{index}_score"] = score.cpu()
+                        reference[f"{name}_{index}_score_on_cpu"] = torch.tensor(score.device.type == "cpu")
                     reference[f"{name}_{index}_prediction"] = prediction.mask_logits.cpu()
                     committed = predictor.commit_video_frame(state, prediction, geometry_mask_delta=delta)
                     reference[f"{name}_{index}_commit"] = committed.mask_logits.cpu()
@@ -97,8 +99,9 @@ def verify_live(predictor: SAM2VideoPredictor, video: Path, reference_path: Path
                 assert prediction.source.presentation_time_seconds == frame.presentation_time_seconds
                 assert torch.equal(prediction.mask_logits.cpu(), reference[f"{name}_{index}_prediction"])
                 assert prediction.object_score_logits is not None
-                assert prediction.object_score_logits.device.type == "cpu"
-                assert torch.equal(prediction.object_score_logits.cpu(), reference[f"{name}_{index}_score"])
+                score = prediction.object_score_logits
+                assert (score.device.type == "cpu") == bool(reference[f"{name}_{index}_score_on_cpu"])
+                assert torch.equal(score.cpu(), reference[f"{name}_{index}_score"])
                 if index:
                     assert prediction.memory_mask_logits is not None
                     assert torch.equal(prediction.memory_mask_logits.cpu(), reference[f"{name}_{index}_native"])
