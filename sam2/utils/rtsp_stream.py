@@ -245,13 +245,18 @@ class RtspFrameReader:
                         self._condition.notify_all()
         except StopIteration:
             self._finish()
-        except (RtspDisconnected, RtspDecoderUnavailable) as error:
-            self._finish((type(error), str(error)))
         except BaseException as error:
             if self._capture_factory is None and _is_transport_error(error):
                 self._finish((RtspDisconnected, f"{failure} ({type(error).__name__})"))
                 return
-            public_error = _redact_worker_error(error, self._url)
+            try:
+                public_error = _redact_worker_error(error, self._url)
+                if isinstance(public_error, (RtspDisconnected, RtspDecoderUnavailable)):
+                    self._finish((type(public_error), str(public_error)))
+                    return
+            except Exception:
+                # A custom decoder exception can reject reconstruction.
+                public_error = RuntimeError(f"{type(error).__name__} diagnostics unavailable")
             with self._condition:
                 self._error = public_error
                 self._disconnected = True
@@ -356,8 +361,8 @@ def _redact_worker_error(error: BaseException, url: str) -> BaseException:
             return seen[id(original)]
         args = tuple(scrub(argument) for argument in original.args)
         if isinstance(original, av.error.FFmpegError):
-            # PyAV's filename and log are read-only and separate from args.
-            # Recreate the typed error so those attributes are sanitized too.
+            # PyAV exposes filename and log as read-only properties.
+            # Recreate the error so each supported field is redacted.
             public = type(original)(*args).with_traceback(original.__traceback__)
         else:
             public = original
@@ -367,6 +372,9 @@ def _redact_worker_error(error: BaseException, url: str) -> BaseException:
                     public.strerror = scrub(public.strerror)
                     public.filename = scrub(public.filename)
                     public.filename2 = scrub(public.filename2)
+                elif isinstance(public, cv2.error):
+                    for field in ("msg", "err", "file", "func"):
+                        setattr(public, field, scrub(getattr(public, field, None)))
             except (AttributeError, TypeError):
                 pass
         seen[id(original)] = public

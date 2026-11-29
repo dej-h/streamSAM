@@ -158,6 +158,33 @@ def check_transport_errors() -> None:
                 raise AssertionError("a decoder authorization failure was hidden")
 
 
+    def disconnected(url: str, _backend: int, _params: list[int]):
+        raise RtspDisconnected(f"failed to open {url}")
+
+    with RtspFrameReader(camera_url, capture_factory=disconnected) as reader:
+        try:
+            reader.read(timeout_seconds=1)
+        except RtspDisconnected as error:
+            assert "fixture-password" not in str(error)
+        else:
+            raise AssertionError("a decoder disconnect was hidden")
+
+    class CustomDecoderFailure(av.error.FFmpegError):
+        def __init__(self, url: str) -> None:
+            super().__init__(22, f"invalid input for {url}", url)
+
+    def nonstandard_failure(url: str, _backend: int, _params: list[int]):
+        raise CustomDecoderFailure(url)
+
+    with RtspFrameReader(camera_url, capture_factory=nonstandard_failure) as reader:
+        try:
+            reader.read(timeout_seconds=1)
+        except RtspReaderError as error:
+            assert "fixture-password" not in str(error.__cause__)
+        else:
+            raise AssertionError("a custom decoder failure was hidden")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--video", type=Path, required=True)
