@@ -80,13 +80,11 @@ inference on CUDA. CUDA frame sharing is supported by the locked PyAV versions
 when their FFmpeg build supports NVIDIA decoding. PyAV 17 can share 8-bit NV12
 frames. PyAV 18 or later exposes layout metadata for native 10-bit input.
 
-`reader.read()` raises `RtspDisconnected` when the stream does not open or a
-decoder read fails. These are the errors the example retries. Any other error
-on the decoder thread, such as a capture constructor that rejects its arguments
-or a decoder that returns non-BGR frames, raises `RtspReaderError` instead.
-Reconnecting does not fix those, so the example stops. The original exception
-is the `__cause__`. Its message shows the camera URL without user name and
-password, and any other copy of the password is masked.
+The example retries `RtspDisconnected` after a transport outage. Strict CUDA
+mode raises `RtspDecoderUnavailable` if the required decoder is unavailable.
+Other worker failures raise `RtspReaderError` and stop the example. The
+underlying exception is available as `__cause__` with camera credentials
+removed from its message.
 
 For an application that supplies its own prompt or mask consumer, pass frames
 from the RTSP reader to the live session.

@@ -95,12 +95,10 @@ class ReconnectBudget:
 class RtspFrameReader:
     """Decode RTSP in the background and return the newest available frame.
 
-    This reader ends an epoch on a failed open or read and then raises
-    ``RtspDisconnected``. Callers start a new reader and predictor session after
-    a disconnect, so temporal state is never silently carried across a camera
-    gap. Any other decoder-worker error raises ``RtspReaderError``, which a
-    reconnect does not fix.
-
+    ``RtspDisconnected`` ends an epoch after a transport outage. Start a
+    fresh reader and tracking session when the publisher returns. Required
+    hardware decode can raise ``RtspDecoderUnavailable``. Other decoder-worker
+    failures raise ``RtspReaderError`` with the original exception as its cause.
 
     PyAV uses CUDA by default when the inference device and stream support it.
     Open and read deadlines match OpenCV's FFmpeg defaults unless overridden.
