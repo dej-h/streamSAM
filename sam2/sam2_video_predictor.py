@@ -953,6 +953,8 @@ class SAM2VideoPredictor(SAM2Base):
         max_frame_num_to_track: int | None = None,
         reverse: bool = False,
         show_progress: bool = True,
+        *,
+        expose_geometry: bool = True,
     ) -> Generator[VideoFramePrediction, None, None]:
         """Yield each mask before it is committed to temporal memory.
 
@@ -1078,10 +1080,10 @@ class SAM2VideoPredictor(SAM2Base):
                 _commit_token=token,
                 memory_mask_logits=(
                     pred_masks_high_res.clone()
-                    if pred_masks_high_res is not None
+                    if expose_geometry and pred_masks_high_res is not None
                     else None
                 ),
-                object_score_logits=object_score_logits.clone(),
+                object_score_logits=object_score_logits.clone() if expose_geometry else None,
             )
             try:
                 yield prediction

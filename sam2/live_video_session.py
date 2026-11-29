@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import time
+from collections.abc import Generator
 from dataclasses import dataclass
 from types import TracebackType
 from typing import TypedDict, cast
@@ -10,7 +11,12 @@ from typing import TypedDict, cast
 import numpy as np
 from numpy.typing import NDArray
 from sam2.live_frame import CapturedFrame
-from sam2.sam2_video_predictor import FrameOutput, SAM2VideoPredictor
+from sam2.sam2_video_predictor import (
+    CommittedVideoFrame,
+    FrameOutput,
+    SAM2VideoPredictor,
+    VideoFramePrediction,
+)
 from sam2.utils.video_stream import LiveVideoFrameSource
 
 
@@ -23,7 +29,30 @@ class _LiveInferenceState(TypedDict):
     num_frames: int
     output_dict: _StoredOutputs
     output_dict_per_obj: dict[int, _StoredOutputs]
-    frames_already_tracked: dict[int, object]
+    cached_features: dict[int, object]
+    constants: dict[str, object]
+
+
+@dataclass(frozen=True)
+class _PendingFrame:
+    iterator: Generator[VideoFramePrediction, None, None]
+    prediction: VideoFramePrediction
+
+
+def _prompt_arrays(
+    points: NDArray[np.float32], labels: NDArray[np.int32] | None,
+) -> tuple[NDArray[np.float32], NDArray[np.int32]]:
+    coords = np.asarray(points, dtype=np.float32)
+    if coords.ndim != 2 or coords.shape[1] != 2 or not len(coords):
+        raise ValueError("points must have shape (N, 2) with at least one point")
+    if not np.isfinite(coords).all():
+        raise ValueError("points must contain finite coordinates")
+    if labels is None:
+        return coords, np.ones(len(coords), dtype=np.int32)
+    values = np.asarray(labels)
+    if values.shape != (len(coords),) or not np.isin(values, (0, 1)).all():
+        raise ValueError("labels must have shape (N,) with values 0 or 1")
+    return coords, values.astype(np.int32, copy=False)
 
 
 @dataclass(frozen=True)
@@ -60,20 +89,25 @@ class LiveVideoSession:
         # The predictor stores inference state in a heterogeneous dictionary.
         # The live session types describe the fields it reads and updates.
         # Model inference stays in the predictor.
+        state = None
         try:
             state = predictor.init_live_state(
                 self._frame_source,
                 offload_state_to_cpu=offload_state_to_cpu,
                 enable_gpu_frame_staging=enable_gpu_frame_staging,
             )
+            predictor.enable_forward_history(state, max_objects=1)
         except BaseException:
-            self._frame_source.close()
+            if state is not None:
+                predictor.close_video_source(state)
+            else:
+                self._frame_source.close()
             raise
         self._state = cast(_LiveInferenceState, state)
-        self._current_frame = first_frame
+        self._current_frame: CapturedFrame | None = first_frame
         self._prompted = False
-        self._closed = False
-        self._failed = False
+        self._next_frame = 0
+        self._pending: _PendingFrame | None = None
 
     def prompt_point(self, x: float, y: float, *, obj_id: int = 1) -> LiveMaskResult:
         """Prompt the first frame in its original pixel coordinates."""
@@ -83,47 +117,49 @@ class LiveVideoSession:
         self,
         points: NDArray[np.float32],
         *,
+        labels: NDArray[np.int32] | None = None,
         obj_id: int = 1,
         mask: NDArray[np.bool_] | None = None,
     ) -> LiveMaskResult:
-        """Prompt one object with positive (x, y) points on the first frame.
+        """Prompt and commit the first frame using labeled pixel coordinates."""
+        self.seed_points(points, labels=labels, obj_id=obj_id, mask=mask)
+        return self._commit_current()
 
-        An optional full-resolution boolean mask provides a spatial estimate
-        for point-based refinement. Dense positive point sets need this shape
-        context to avoid overwhelming the sparse prompt decoder. The mask is
-        a decoder hint; it does not restore temporal state from another session.
+    def seed_points(
+        self,
+        points: NDArray[np.float32],
+        *,
+        labels: NDArray[np.int32] | None = None,
+        obj_id: int = 1,
+        mask: NDArray[np.bool_] | None = None,
+    ) -> None:
+        """Stage first-frame points for the next call to predict.
+
+        Include labels are 1 and exclude labels are 0. Omitted labels include
+        every point. A full-resolution boolean mask provides a spatial
+        estimate for point refinement. Dense positive point sets need this
+        shape context to avoid overwhelming the sparse prompt decoder. The
+        mask is a decoder hint; it does not restore another session's memory.
         """
-        self._require_unprompted()
-        points = np.asarray(points, dtype=np.float32)
-        if points.ndim != 2 or points.shape[1] != 2 or not len(points):
-            raise ValueError("points must have shape (N, 2) with at least one point")
-        if not np.isfinite(points).all():
-            raise ValueError("points must contain finite coordinates")
+        frame = self._require_unprompted()
+        coords, labels = _prompt_arrays(points, labels)
         if mask is not None and (
-            mask.dtype != np.bool_ or mask.shape != self._current_frame.bgr.shape[:2]
+            mask.dtype != np.bool_ or mask.shape != frame.bgr.shape[:2]
         ):
-            raise ValueError(
-                "mask must be boolean and match the first frame dimensions"
-            )
+            raise ValueError("mask must be boolean and match the first frame dimensions")
         try:
             if mask is not None:
                 self._predictor.add_new_mask(
-                    inference_state=self._state,
-                    frame_idx=0,
-                    obj_id=obj_id,
-                    mask=mask,
+                    inference_state=self._state, frame_idx=0, obj_id=obj_id, mask=mask
                 )
             self._predictor.add_new_points_or_box(
-                inference_state=self._state,
-                frame_idx=0,
-                obj_id=obj_id,
-                points=points,
-                labels=np.ones(len(points), dtype=np.int32),
+                inference_state=self._state, frame_idx=0, obj_id=obj_id,
+                points=coords, labels=labels,
             )
         except BaseException:
-            self._failed = True
+            self.close()
             raise
-        return self._commit_current()
+        self._prompted = True
 
     def prompt_box(
         self, box: tuple[float, float, float, float], *, obj_id: int = 1
@@ -132,26 +168,64 @@ class LiveVideoSession:
         self._require_unprompted()
         try:
             self._predictor.add_new_points_or_box(
-                inference_state=self._state,
-                frame_idx=0,
-                obj_id=obj_id,
+                inference_state=self._state, frame_idx=0, obj_id=obj_id,
                 box=np.asarray(box, dtype=np.float32),
             )
         except BaseException:
-            self._failed = True
+            self.close()
             raise
+        self._prompted = True
         return self._commit_current()
 
-    def track(self, frame: CapturedFrame) -> LiveMaskResult:
-        """Track the next received frame, preserving the previous SAM 2 memory."""
-        self._require_open()
-        if not self._prompted:
-            raise RuntimeError("prompt the first live frame before tracking")
-        if frame.decoded_sequence <= self._current_frame.decoded_sequence:
+    def submit_frame(self, frame: CapturedFrame) -> None:
+        """Supply the next frame to a caller that advances through predict()."""
+        previous = self._require_open()
+        if self._next_frame < self._state["num_frames"]:
+            raise RuntimeError("commit the current live frame before submitting another")
+        if frame.decoded_sequence <= previous.decoded_sequence:
             raise ValueError("decoded frame sequence must increase")
         frame_idx = self._frame_source.append_bgr_frame(frame.bgr)
         self._state["num_frames"] = frame_idx + 1
         self._current_frame = frame
+
+    def predict(self, frame: CapturedFrame | None = None) -> VideoFramePrediction:
+        """Return one candidate, including native logits for a tracked frame.
+
+        Call without a frame for the seeded first frame or a submitted frame.
+        The caller must commit it before accepting another frame.
+        """
+        if frame is not None:
+            self.submit_frame(frame)
+        return self._predict_current(expose_geometry=True)
+
+    def commit(
+        self,
+        prediction: VideoFramePrediction | None = None,
+        *,
+        geometry_mask_delta: torch.Tensor | None = None,
+    ) -> CommittedVideoFrame:
+        """Commit the pending candidate with an optional native memory delta."""
+        self._require_open()
+        pending = self._pending
+        if pending is None:
+            raise RuntimeError("no live frame is awaiting commit")
+        if prediction is not None and prediction is not pending.prediction:
+            raise ValueError("prediction does not match the pending live frame")
+        try:
+            result = self._predictor.commit_video_frame(
+                self._state, pending.prediction, geometry_mask_delta=geometry_mask_delta,
+            )
+        except BaseException:
+            self.close()
+            raise
+        self._pending = None
+        self._next_frame += 1
+        pending.iterator.close()
+        return result
+
+    def track(self, frame: CapturedFrame) -> LiveMaskResult:
+        """Track and commit the next received frame."""
+        self.submit_frame(frame)
         return self._commit_current()
 
     @property
@@ -162,13 +236,20 @@ class LiveVideoSession:
         )
 
     def close(self) -> None:
-        if self._closed:
+        if self._current_frame is None:
             return
-        self._closed = True
+        self._current_frame = None
+        pending, self._pending = self._pending, None
         try:
-            self._predictor.close_video_source(self._state)
+            if pending is not None:
+                pending.iterator.close()
         finally:
-            self._predictor.reset_state(self._state)
+            try:
+                self._predictor.close_video_source(self._state)
+            finally:
+                self._predictor.reset_state(self._state)
+                self._state["cached_features"].clear()
+                self._state["constants"].clear()
 
     def __enter__(self) -> LiveVideoSession:
         return self
@@ -181,67 +262,51 @@ class LiveVideoSession:
     ) -> None:
         self.close()
 
-    def _commit_current(self) -> LiveMaskResult:
-        frame_idx = self._state["num_frames"] - 1
-        predictions = self._predictor.propagate_in_video_predictions(
-            self._state,
-            start_frame_idx=frame_idx,
-            max_frame_num_to_track=0,
-            show_progress=False,
+    def _predict_current(self, *, expose_geometry: bool) -> VideoFramePrediction:
+        self._require_open()
+        if self._pending is not None:
+            raise RuntimeError("commit the pending live frame before predicting again")
+        if not self._prompted:
+            raise RuntimeError("prompt the first live frame before tracking")
+        if self._next_frame == self._state["num_frames"]:
+            raise RuntimeError("submit the next live frame before predicting")
+        iterator = self._predictor.propagate_in_video_predictions(
+            self._state, start_frame_idx=self._next_frame, max_frame_num_to_track=0,
+            show_progress=False, expose_geometry=expose_geometry,
         )
         try:
-            prediction = next(predictions)
-            committed = self._predictor.commit_video_frame(self._state, prediction)
+            prediction = next(iterator)
         except BaseException:
-            self._failed = True
+            try:
+                iterator.close()
+            finally:
+                self.close()
             raise
-        finally:
-            predictions.close()
-        self._prompted = True
-        self._retire_old_outputs(next_frame_idx=frame_idx + 1)
+        self._pending = _PendingFrame(iterator, prediction)
+        return prediction
+
+    def _commit_current(self) -> LiveMaskResult:
+        frame = self._require_open()
+        prediction = self._predict_current(expose_geometry=False)
+        committed = self.commit(prediction)
         masks = (committed.mask_logits > 0).squeeze(1).to(device="cpu").numpy().copy()
         return LiveMaskResult(
-            processed_index=frame_idx,
-            decoded_sequence=self._current_frame.decoded_sequence,
-            presentation_time_seconds=self._current_frame.presentation_time_seconds,
-            receive_to_mask_seconds=time.monotonic()
-            - self._current_frame.received_at_monotonic,
+            processed_index=committed.frame_idx,
+            decoded_sequence=frame.decoded_sequence,
+            presentation_time_seconds=frame.presentation_time_seconds,
+            receive_to_mask_seconds=time.monotonic() - frame.received_at_monotonic,
             object_ids=committed.object_ids,
             masks=masks,
         )
 
-    def _retire_old_outputs(self, *, next_frame_idx: int) -> None:
-        """Keep every non-conditioning frame the next forward step could read."""
-        stride = self._predictor.memory_temporal_stride_for_eval
-        memory_lookback = (
-            1 + max(0, self._predictor.num_maskmem - 2) * stride
-            if self._predictor.num_maskmem > 1
-            else 0
-        )
-        pointer_lookback = (
-            self._predictor.max_obj_ptrs_in_encoder - 1
-            if self._predictor.use_obj_ptrs_in_encoder
-            else 0
-        )
-        keep_from = max(1, next_frame_idx - max(memory_lookback, pointer_lookback))
-        outputs = self._state["output_dict"]
-        per_object = self._state["output_dict_per_obj"]
-        tracked = self._state["frames_already_tracked"]
-        for old_index in tuple(outputs["non_cond_frame_outputs"]):
-            if old_index >= keep_from:
-                continue
-            outputs["non_cond_frame_outputs"].pop(old_index)
-            for object_outputs in per_object.values():
-                object_outputs["non_cond_frame_outputs"].pop(old_index, None)
-            tracked.pop(old_index, None)
-
-    def _require_open(self) -> None:
-        if self._closed:
+    def _require_open(self) -> CapturedFrame:
+        frame = self._current_frame
+        if frame is None:
             raise RuntimeError("live video session is closed")
-        if self._failed:
-            raise RuntimeError("live video session failed; start a new session")
+        return frame
 
-    def _require_unprompted(self) -> None:
-        self._require_open()
+    def _require_unprompted(self) -> CapturedFrame:
+        frame = self._require_open()
         if self._prompted:
             raise RuntimeError("live video session already has its initial prompt")
+        return frame
