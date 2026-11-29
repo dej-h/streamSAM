@@ -948,6 +948,7 @@ class SAM2VideoPredictor(SAM2Base):
             start_frame_idx=start_frame_idx,
             max_frame_num_to_track=max_frame_num_to_track,
             reverse=reverse,
+            expose_geometry=False,
         )
         try:
             for prediction in predictions:
