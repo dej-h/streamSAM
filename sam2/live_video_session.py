@@ -6,11 +6,12 @@ import time
 from collections.abc import Generator
 from dataclasses import dataclass
 from types import TracebackType
-from typing import TypedDict, cast
+from typing import Generic, Literal, TypedDict, TypeVar, cast, overload
 
 import numpy as np
 from numpy.typing import NDArray
 import torch
+
 from sam2.live_frame import CapturedFrame
 from sam2.sam2_video_predictor import (
     CommittedVideoFrame,
@@ -31,6 +32,9 @@ class _LiveInferenceState(TypedDict):
     output_dict: _StoredOutputs
     cached_features: dict[int, object]
     constants: dict[str, object]
+
+
+_MaskArray = TypeVar("_MaskArray", NDArray[np.bool_], torch.Tensor)
 
 
 @dataclass
@@ -56,13 +60,13 @@ def _prompt_arrays(
 
 
 @dataclass(frozen=True)
-class LiveMaskResult:
+class LiveMaskResult(Generic[_MaskArray]):
     processed_index: int
     decoded_sequence: int
     presentation_time_seconds: float | None
     receive_to_mask_seconds: float
     object_ids: tuple[int, ...]
-    masks: NDArray[np.bool_]
+    masks: _MaskArray
 
 
 @dataclass(frozen=True)
@@ -88,25 +92,55 @@ class LiveCommittedFrame(CommittedVideoFrame):
     source: LiveFrameReceipt
 
 
-class LiveVideoSession:
+class LiveVideoSession(Generic[_MaskArray]):
     """Feed arriving frames through the existing SAM 2 predict/commit core.
 
     A session tracks one prompted object forward. The caller selects which decoded
     frames to submit. The session assigns consecutive indices to accepted frames
     for temporal memory and returns the original decoded sequence with each mask.
+    Set ``mask_output="tensor"`` to keep boolean masks on the inference device.
+    The default returns writable NumPy-owned arrays on CPU.
     Start a new session after a source discontinuity or resolution change.
     """
+
+    @overload
+    def __init__(
+        self: LiveVideoSession[NDArray[np.bool_]],
+        predictor: SAM2VideoPredictor,
+        first_frame: CapturedFrame,
+        *,
+        mask_output: Literal["numpy"] = "numpy",
+        offload_state_to_cpu: bool = True,
+        enable_gpu_frame_staging: bool = True,
+        _preserve_first_frame_features: bool = False,
+    ) -> None: ...
+
+    @overload
+    def __init__(
+        self: LiveVideoSession[torch.Tensor],
+        predictor: SAM2VideoPredictor,
+        first_frame: CapturedFrame,
+        *,
+        mask_output: Literal["tensor"],
+        offload_state_to_cpu: bool = True,
+        enable_gpu_frame_staging: bool = True,
+        _preserve_first_frame_features: bool = False,
+    ) -> None: ...
 
     def __init__(
         self,
         predictor: SAM2VideoPredictor,
         first_frame: CapturedFrame,
         *,
+        mask_output: Literal["numpy", "tensor"] = "numpy",
         offload_state_to_cpu: bool = True,
         enable_gpu_frame_staging: bool = True,
         _preserve_first_frame_features: bool = False,
     ) -> None:
+        if mask_output not in ("numpy", "tensor"):
+            raise ValueError("mask_output must be 'numpy' or 'tensor'")
         self._predictor = predictor
+        self._mask_output = mask_output
         self._frame_source = LiveVideoFrameSource(
             first_frame.bgr, image_size=predictor.image_size
         )
@@ -134,7 +168,9 @@ class LiveVideoSession:
         self._next_frame = 0
         self._pending: _PendingFrame | None = None
 
-    def prompt_point(self, x: float, y: float, *, obj_id: int = 1) -> LiveMaskResult:
+    def prompt_point(
+        self, x: float, y: float, *, obj_id: int = 1
+    ) -> LiveMaskResult[_MaskArray]:
         """Prompt the first frame in its original pixel coordinates."""
         return self.prompt_points(np.array([[x, y]], dtype=np.float32), obj_id=obj_id)
 
@@ -145,7 +181,7 @@ class LiveVideoSession:
         labels: NDArray[np.int32] | None = None,
         obj_id: int = 1,
         mask: NDArray[np.bool_] | None = None,
-    ) -> LiveMaskResult:
+    ) -> LiveMaskResult[_MaskArray]:
         """Prompt and commit the first frame using labeled pixel coordinates."""
         self.seed_points(points, labels=labels, obj_id=obj_id, mask=mask)
         return self._commit_current()
@@ -188,7 +224,7 @@ class LiveVideoSession:
 
     def prompt_box(
         self, box: tuple[float, float, float, float], *, obj_id: int = 1
-    ) -> LiveMaskResult:
+    ) -> LiveMaskResult[_MaskArray]:
         """Prompt the first frame with an (x0, y0, x1, y1) box."""
         self._require_unprompted()
         try:
@@ -262,7 +298,7 @@ class LiveVideoSession:
             source=source,
         )
 
-    def track(self, frame: CapturedFrame) -> LiveMaskResult:
+    def track(self, frame: CapturedFrame) -> LiveMaskResult[_MaskArray]:
         """Track and commit the next received frame."""
         self.submit_frame(frame)
         return self._commit_current()
@@ -290,7 +326,7 @@ class LiveVideoSession:
                 self._state["cached_features"].clear()
                 self._state["constants"].clear()
 
-    def __enter__(self) -> LiveVideoSession:
+    def __enter__(self) -> LiveVideoSession[_MaskArray]:
         return self
 
     def __exit__(
@@ -340,18 +376,25 @@ class LiveVideoSession:
         pending.iterator.close()
         return result
 
-    def _commit_current(self) -> LiveMaskResult:
+    def _commit_current(self) -> LiveMaskResult[_MaskArray]:
         frame = self._require_open()
         pending = self._predict_current(expose_geometry=False)
         committed = self._commit_pending(pending)
-        masks = (committed.mask_logits > 0).squeeze(1).to(device="cpu").numpy().copy()
+        masks = (committed.mask_logits > 0).squeeze(1)
+        output: torch.Tensor | NDArray[np.bool_] = masks
+        if self._mask_output == "numpy":
+            # Transfer directly into NumPy-owned storage. The blocking copy
+            # makes the array ready for CPU readers when the call returns.
+            cpu_masks = np.empty(masks.shape, dtype=np.bool_)
+            torch.from_numpy(cpu_masks).copy_(masks)
+            output = cpu_masks
         return LiveMaskResult(
             processed_index=committed.frame_idx,
             decoded_sequence=frame.decoded_sequence,
             presentation_time_seconds=frame.presentation_time_seconds,
             receive_to_mask_seconds=time.monotonic() - frame.received_at_monotonic,
             object_ids=committed.object_ids,
-            masks=masks,
+            masks=cast(_MaskArray, output),
         )
 
     def _require_open(self) -> CapturedFrame:
