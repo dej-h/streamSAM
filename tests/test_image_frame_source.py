@@ -221,6 +221,13 @@ class ImageSourceTests(unittest.TestCase):
             InitHarness().init_state(frame_source=source)
         self.assertTrue(source.stats().closed)
 
+    def test_original_frame_retention_rejection_closes_supplied_source(self) -> None:
+        source = self.source()
+        with self.assertRaisesRegex(ValueError, "retaining original frames requires a video path"):
+            InitHarness().init_state(frame_source=source, retain_original_frames=True)
+        self.assertTrue(source.stats().closed)
+        self.assertFalse(source._worker.is_alive())
+
     def test_device_lookup_failure_closes_supplied_source(self) -> None:
         class BrokenDevice(InitHarness):
             @property
