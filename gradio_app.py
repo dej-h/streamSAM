@@ -207,7 +207,6 @@ def preprocess_video_in(video_path, session_state):
     )
     return [
         gr.update(open=False),
-        gr.update(open=False),
         first_frame,
         None,
         gr.update(value=None, visible=False),
