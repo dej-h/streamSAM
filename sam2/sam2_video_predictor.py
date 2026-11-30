@@ -1089,6 +1089,16 @@ class SAM2VideoPredictor(SAM2Base):
             object_score_logits = current_out["object_score_logits"]
             if not isinstance(object_score_logits, torch.Tensor):
                 raise TypeError("pending frame has invalid object-score logits")
+            exposed_score = None
+            if expose_geometry:
+                if memory_already_encoded:
+                    exposed_score = object_score_logits.clone()
+                else:
+                    exposed_score = _store_inference_tensor(
+                        object_score_logits, inference_state["storage_device"]
+                    )
+                    if exposed_score is object_score_logits:
+                        exposed_score = exposed_score.clone()
             prediction = VideoFramePrediction(
                 frame_idx=frame_idx,
                 object_ids=object_ids,
@@ -1099,7 +1109,7 @@ class SAM2VideoPredictor(SAM2Base):
                     if expose_geometry and pred_masks_high_res is not None
                     else None
                 ),
-                object_score_logits=object_score_logits.clone() if expose_geometry else None,
+                object_score_logits=exposed_score,
             )
             try:
                 yield prediction
@@ -1256,6 +1266,12 @@ class SAM2VideoPredictor(SAM2Base):
                 )
             current_out["maskmem_features"] = maskmem_features
             current_out["maskmem_pos_enc"] = maskmem_pos_enc
+            if not pending.memory_already_encoded:
+                # The prediction keeps its score on the compute device until
+                # memory encoding consumes it. Apply the storage policy on commit.
+                current_out["object_score_logits"] = _store_inference_tensor(
+                    object_score_logits, inference_state["storage_device"]
+                )
 
         output_dict = inference_state["output_dict"]
         output_dict[pending.storage_key][pending.frame_idx] = current_out
@@ -1593,7 +1609,9 @@ class SAM2VideoPredictor(SAM2Base):
         # them with the rest of the inference state so long videos do not grow VRAM;
         # memory attention moves only its bounded selected pointer window to CUDA.
         obj_ptr = _store_inference_tensor(current_out["obj_ptr"], storage_device)
-        object_score_logits = _store_inference_tensor(current_out["object_score_logits"], storage_device)
+        object_score_logits = current_out["object_score_logits"]
+        if not retain_high_res_masks:
+            object_score_logits = _store_inference_tensor(object_score_logits, storage_device)
         # make a compact version of this frame's output to reduce the state size
         compact_current_out = {
             "maskmem_features": maskmem_features,

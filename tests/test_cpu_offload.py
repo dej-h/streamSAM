@@ -83,7 +83,7 @@ class CpuOffloadTests(unittest.TestCase):
             self.assert_publications(publications, 1)
             torch.testing.assert_close(features, torch.full_like(features, 7), rtol=0, atol=0)
 
-    def test_adjusted_commit_publishes_ready_cpu_mask(self) -> None:
+    def test_adjusted_commit_publishes_ready_cpu_mask_and_score(self) -> None:
         token = object()
         output = {"pred_masks": torch.zeros(1, 1, 2, 2), "maskmem_features": None, "maskmem_pos_enc": None,
                   "obj_ptr": self.value, "object_score_logits": self.value}
@@ -92,13 +92,16 @@ class CpuOffloadTests(unittest.TestCase):
                           output_dict={"cond_frame_outputs": {}, "non_cond_frame_outputs": {}},
                           output_dict_per_obj={0: {"cond_frame_outputs": {}, "non_cond_frame_outputs": {}}})
         prediction = VideoFramePrediction(1, (0,), self.value, token, self.value)
-        # Isolate mask publication: a subsequent blocking memory copy must not
-        # accidentally conceal an incomplete earlier mask copy.
+        # Record each copy when it returns so a later blocking transfer
+        # cannot hide an incomplete earlier one.
         with patch.object(self.predictor, "_run_memory_encoder", return_value=(None, None)), delayed_cpu_copies() as publications:
             self.predictor.commit_video_frame(self.state, prediction, adjusted_mask_logits=self.value)
-            self.assert_publications(publications, 1)
-            mask = self.state["output_dict"]["non_cond_frame_outputs"][1]["pred_masks"]
-            torch.testing.assert_close(mask, torch.full_like(mask, 7), rtol=0, atol=0)
+            self.assert_publications(publications, 2)
+            committed = self.state["output_dict"]["non_cond_frame_outputs"][1]
+            for name in ("pred_masks", "object_score_logits"):
+                tensor = committed[name]
+                self.assertEqual(tensor.device.type, "cpu")
+                torch.testing.assert_close(tensor, torch.full_like(tensor, 7), rtol=0, atol=0)
 
 
 if __name__ == "__main__":
