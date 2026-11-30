@@ -8,6 +8,7 @@ import numpy as np
 from numpy.typing import NDArray
 import torch
 
+from sam2.utils.gpu_frame_stager import GpuFrameStager
 from sam2.utils.video_output_writer import BoundedVideoMaskWriter
 from sam2.utils.video_stream import SequentialMp4FrameSource
 
@@ -131,6 +132,35 @@ def main() -> None:
     np.testing.assert_array_equal(annotated["shared"], annotated["standalone"])
     assert source.stats().maximum_depth <= 1
     print("Shared original-frame order, retry, writer parity, and decode bounds passed.")
+
+
+    if torch.cuda.is_available():
+        with patch.object(cv2, "VideoCapture", Capture):
+            source = SequentialMp4FrameSource(
+                video_path="input.mp4", image_size=4, capacity=1,
+                img_mean=(0.0, 0.0, 0.0), img_std=(1.0, 1.0, 1.0),
+                retain_original_frames=True,
+            )
+            try:
+                stager = GpuFrameStager(frame_source=source, device=torch.device("cuda"))
+                try:
+                    for index in (0, 1):
+                        with stager.acquire(index):
+                            assert source.original_frame(index) is originals[index]
+                    stager.prefetch(2)
+                    stager.restart_forward_prefetch(source.rewind_original_frames)
+                    staged_before_retry = stager.stats().staged_frames
+                    for index in (0, 1, 2):
+                        with stager.acquire(index) as tensor:
+                            torch.testing.assert_close(tensor[2, 0, 0].cpu(), torch.tensor(index * 10 / 255))
+                            assert source.original_frame(index) is originals[index]
+                    assert stager.stats().staged_frames == staged_before_retry + 3
+                    assert source.stats().seek_count == 1
+                finally:
+                    stager.close()
+            finally:
+                source.close()
+        print("CUDA staging reloads original frames after rewinding.")
 
 
 if __name__ == "__main__":

@@ -6,6 +6,7 @@
 
 import copy
 import os
+from contextlib import ExitStack
 from datetime import datetime
 
 import gradio as gr
@@ -163,31 +164,33 @@ def preprocess_video_in(video_path, session_state):
             session_state,
         )
 
-    previous_state = session_state.get("inference_state")
-    if previous_state is not None:
-        predictor.close_video_source(previous_state)
-        predictor.reset_state(previous_state)
-    cleanup_temp_chunks(session_state)
-
-    inference_state = predictor.init_state(
-        video_path=video_path,
-        offload_video_to_cpu=True,
-        offload_state_to_cpu=True,
-        frame_loading="lazy",
-        frame_buffer_size=FRAME_BUFFER_SIZE,
-        enable_gpu_frame_staging=DEVICE == "cuda",
-        gpu_frame_staging_slots=GPU_STAGING_SLOTS,
-        retain_original_frames=True,
-    )
     try:
-        frame_source = predictor.start_sequential_annotation(inference_state)
-        metadata = frame_source.metadata
-        first_frame = cv2.cvtColor(
-            frame_source.original_frame(0, consume=False), cv2.COLOR_BGR2RGB
-        )
-    except BaseException:
-        predictor.close_video_source(inference_state)
-        raise
+        with ExitStack() as cleanup:
+            inference_state = predictor.init_state(
+                video_path=video_path,
+                offload_video_to_cpu=True,
+                offload_state_to_cpu=True,
+                frame_loading="lazy",
+                frame_buffer_size=FRAME_BUFFER_SIZE,
+                enable_gpu_frame_staging=DEVICE == "cuda",
+                gpu_frame_staging_slots=GPU_STAGING_SLOTS,
+                retain_original_frames=True,
+            )
+            cleanup.callback(predictor.close_video_source, inference_state)
+            frame_source = predictor.start_sequential_annotation(inference_state)
+            metadata = frame_source.metadata
+            first_frame = cv2.cvtColor(
+                frame_source.original_frame(0, consume=False), cv2.COLOR_BGR2RGB
+            )
+
+            previous_state = session_state.get("inference_state")
+            cleanup_temp_chunks(session_state)
+            if previous_state is not None:
+                predictor.reset_state(previous_state)
+            cleanup.pop_all()
+    except (OSError, RuntimeError, ValueError) as error:
+        raise gr.Error("Could not prepare the input video.") from error
+
     session_state["first_frame"] = copy.deepcopy(first_frame)
     session_state["video_path"] = video_path
     session_state["video_fps"] = metadata.fps

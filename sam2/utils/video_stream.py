@@ -310,14 +310,16 @@ class SequentialMp4FrameSource:
                 self._condition.wait()
                 self._wait_seconds += time.perf_counter() - wait_started_at
 
-    def rewind_original_frames(self) -> None:
-        """Start an annotation pass after any previous model requests finish."""
+    def rewind_original_frames(self) -> bool:
+        """Return whether starting another annotation pass requires a seek."""
         with self._condition:
             self._raise_if_unavailable_locked()
             if self._original_frames is None:
                 raise RuntimeError("this frame source does not retain original frames")
             if 0 not in self._original_frames and self._decode_index > 0:
                 self._request_seek_locked(0)
+                return True
+            return False
 
     def original_frame(self, index: int, *, consume: bool = True) -> NDArray[np.uint8]:
         """Read an original frame for an ordered annotation pass.

@@ -375,8 +375,9 @@ class SAM2VideoPredictor(SAM2Base):
             raise ValueError("sequential annotation requires a lazy video source")
         frame_stager = inference_state.get("frame_stager")
         if isinstance(frame_stager, GpuFrameStager):
-            frame_stager.restart_forward_prefetch()
-        frame_source.rewind_original_frames()
+            frame_stager.restart_forward_prefetch(frame_source.rewind_original_frames)
+        else:
+            frame_source.rewind_original_frames()
         return frame_source
 
     def close_video_source(self, inference_state) -> None:
