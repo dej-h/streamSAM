@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
+from threading import Thread
 from unittest.mock import patch
 
 import cv2
@@ -161,6 +162,35 @@ def main() -> None:
             finally:
                 source.close()
         print("CUDA staging reloads original frames after rewinding.")
+
+
+    open_error = RuntimeError("decoder could not open")
+    with patch.object(
+        SequentialMp4FrameSource, "_open_capture", side_effect=(Capture("input.mp4"), open_error)
+    ):
+        source = SequentialMp4FrameSource(
+            video_path="input.mp4", image_size=4, capacity=1,
+            img_mean=(0.0, 0.0, 0.0), img_std=(1.0, 1.0, 1.0),
+            retain_original_frames=True,
+        )
+        failures: list[RuntimeError] = []
+
+        def read_first_frame() -> None:
+            try:
+                source[0]
+            except RuntimeError as error:
+                failures.append(error)
+
+        reader = Thread(target=read_first_frame, daemon=True)
+        try:
+            reader.start()
+            reader.join(timeout=5)
+            assert not reader.is_alive(), "worker open failure blocked the frame reader"
+            assert len(failures) == 1 and failures[0].__cause__ is open_error
+        finally:
+            source.close()
+            reader.join(timeout=5)
+    print("Worker open failures reach waiting frame readers.")
 
 
 if __name__ == "__main__":

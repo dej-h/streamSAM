@@ -376,8 +376,9 @@ class SequentialMp4FrameSource:
     def _decode_loop(self) -> None:
         decode_index = 0
         generation = 0
-        capture = self._open_capture()
+        capture: cv2.VideoCapture | None = None
         try:
+            capture = self._open_capture()
             while True:
                 seek_index: int | None = None
                 with self._condition:
@@ -427,7 +428,8 @@ class SequentialMp4FrameSource:
                 self._exception = error
                 self._condition.notify_all()
         finally:
-            capture.release()
+            if capture is not None:
+                capture.release()
 
     def _normalize_frame(self, bgr_frame: np.ndarray) -> torch.Tensor:
         normalized = _normalize_bgr_frame(

@@ -414,23 +414,7 @@ with gr.Blocks() as demo:
 
                 output_video = gr.Video(visible=False)
 
-    # When new video is uploaded
-    video_in.upload(
-        fn=preprocess_video_in,
-        inputs=[
-            video_in,
-            session_state,
-        ],
-        outputs=[
-            video_in_drawer,  # Accordion to hide uploaded video player
-            points_map,  # Image component where we add new tracking points
-            output_image,
-            output_video,
-            session_state,
-        ],
-        queue=False,
-    )
-
+    # Both a browser upload and example selection change the video value.
     video_in.change(
         fn=preprocess_video_in,
         inputs=[
