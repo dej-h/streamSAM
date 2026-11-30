@@ -159,17 +159,17 @@ class SAM2VideoPredictor(SAM2Base):
         """
         if (video_path is None) == (frame_source is None):
             raise ValueError("provide exactly one of video_path and frame_source")
-        if retain_original_frames and (
-            enable_concurrent_image_encoder or frame_source is not None
-        ):
-            raise ValueError(
-                "retaining original frames requires a video path and sequential image encoding"
-            )
         inference_state = {"frame_source": frame_source}
         with contextlib.ExitStack() as cleanup:
             cleanup.callback(self.close_video_source, inference_state)
+            if retain_original_frames and (
+                enable_concurrent_image_encoder or frame_source is not None
+            ):
+                raise ValueError(
+                    "retaining original frames requires a video path and sequential image encoding"
+                )
             compute_device = self.device  # device of the model
-            if frame_loading == "lazy" and not isinstance(frame_source, LiveVideoFrameSource):
+            if frame_loading == "lazy":
                 offload_video_to_cpu = True
             if frame_source is None:
                 assert video_path is not None
