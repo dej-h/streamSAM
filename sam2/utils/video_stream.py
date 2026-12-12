@@ -6,11 +6,12 @@ import time
 from collections import OrderedDict
 from dataclasses import dataclass
 from pathlib import Path
-from threading import Condition, Thread
+from threading import Condition, Lock, Thread
 from typing import Literal, Protocol, Sequence, runtime_checkable
 
 import cv2
 import numpy as np
+from numpy.typing import NDArray
 import torch
 
 from sam2.utils.misc import _load_img_as_tensor, load_video_frames
@@ -42,6 +43,10 @@ class FrameSourceStats:
     wait_count: int
     wait_seconds: float
     closed: bool
+
+
+class LiveResolutionChanged(ValueError):
+    """A frame no longer matches the dimensions of the current tracking epoch."""
 
 
 class FrameStorage(Protocol):
@@ -102,8 +107,106 @@ class EagerFrameSource:
         self._closed = True
 
 
+class LiveVideoFrameSource:
+    """Expose the current live frame through the existing indexed frame contract.
+
+    Indices count frames accepted for inference and advance by one on each append.
+    Only the current frame is readable. The predictor retains temporal features
+    separately, so earlier image tensors need not stay in this source.
+    """
+
+    def __init__(
+        self,
+        first_bgr_frame: NDArray[np.uint8],
+        image_size: int,
+        img_mean: RgbMean = (0.485, 0.456, 0.406),
+        img_std: RgbStd = (0.229, 0.224, 0.225),
+    ) -> None:
+        if image_size <= 0:
+            raise ValueError("image size must be positive")
+        height, width = _bgr_dimensions(first_bgr_frame)
+        self._image_size = image_size
+        self._video_height = height
+        self._video_width = width
+        self._img_mean = torch.tensor(img_mean, dtype=torch.float32)[:, None, None]
+        self._img_std = torch.tensor(img_std, dtype=torch.float32)[:, None, None]
+        self._preprocessing_identity = _preprocessing_identity(
+            image_size, img_mean, img_std
+        )
+        self._lock = Lock()
+        self._current_frame = self._normalize_frame(first_bgr_frame)
+        self._current_index = 0
+        self._closed = False
+
+    @property
+    def metadata(self) -> FrameSourceMetadata:
+        with self._lock:
+            return FrameSourceMetadata(
+                frame_count=self._current_index + 1,
+                video_height=self._video_height,
+                video_width=self._video_width,
+                fps=None,
+                image_size=self._image_size,
+                preprocessing_identity=self._preprocessing_identity,
+            )
+
+    def __len__(self) -> int:
+        with self._lock:
+            return self._current_index + 1
+
+    def __getitem__(self, index: int) -> torch.Tensor:
+        with self._lock:
+            if self._closed:
+                raise RuntimeError("live frame source is closed")
+            if index != self._current_index:
+                raise IndexError(f"live frame {index} is no longer available")
+            return self._current_frame
+
+    def append_bgr_frame(self, bgr_frame: NDArray[np.uint8]) -> int:
+        height, width = _bgr_dimensions(bgr_frame)
+        if (height, width) != (self._video_height, self._video_width):
+            raise LiveResolutionChanged(
+                "live video dimensions changed; start a new tracking session"
+            )
+        normalized = self._normalize_frame(bgr_frame)
+        with self._lock:
+            if self._closed:
+                raise RuntimeError("live frame source is closed")
+            self._current_index += 1
+            self._current_frame = normalized
+            return self._current_index
+
+    def stats(self) -> FrameSourceStats:
+        with self._lock:
+            return FrameSourceStats(
+                capacity=1,
+                current_depth=0 if self._closed else 1,
+                maximum_depth=1,
+                decoded_frames=self._current_index + 1,
+                seek_count=0,
+                wait_count=0,
+                wait_seconds=0.0,
+                closed=self._closed,
+            )
+
+    def close(self) -> None:
+        with self._lock:
+            self._closed = True
+            self._current_frame = torch.empty(0)
+
+    def _normalize_frame(self, bgr_frame: np.ndarray) -> torch.Tensor:
+        return _normalize_bgr_frame(
+            bgr_frame, self._image_size, self._img_mean, self._img_std
+        )
+
+
 class SequentialMp4FrameSource:
-    """Pull normalized MP4 frames into a bounded CPU queue."""
+    """Pull normalized MP4 frames into a bounded CPU queue.
+
+    Sequential annotation can retain the BGR frames used for normalization.
+    The original-frame window covers the normalized queue, the current
+    prediction, and one adjacent frame prefetched by the GPU stager.
+    """
 
     def __init__(
         self,
@@ -113,6 +216,7 @@ class SequentialMp4FrameSource:
         img_mean: RgbMean,
         img_std: RgbStd,
         pin_memory: bool = False,
+        retain_original_frames: bool = False,
     ) -> None:
         if image_size <= 0:
             raise ValueError("image size must be positive")
@@ -158,6 +262,9 @@ class SequentialMp4FrameSource:
         self._pin_memory = pin_memory and torch.cuda.is_available()
         self._condition = Condition()
         self._frames: OrderedDict[int, torch.Tensor] = OrderedDict()
+        self._original_frames: OrderedDict[int, NDArray[np.uint8]] | None = (
+            OrderedDict() if retain_original_frames else None
+        )
         self._generation = 0
         self._decode_index = 0
         self._seek_request: tuple[int, int] | None = None
@@ -203,6 +310,43 @@ class SequentialMp4FrameSource:
                 self._condition.wait()
                 self._wait_seconds += time.perf_counter() - wait_started_at
 
+    def rewind_original_frames(self) -> bool:
+        """Return whether starting another annotation pass requires a seek."""
+        with self._condition:
+            self._raise_if_unavailable_locked()
+            if self._original_frames is None:
+                raise RuntimeError("this frame source does not retain original frames")
+            if 0 not in self._original_frames and self._decode_index > 0:
+                self._request_seek_locked(0)
+                return True
+            return False
+
+    def original_frame(self, index: int, *, consume: bool = True) -> NDArray[np.uint8]:
+        """Read an original frame for an ordered annotation pass.
+
+        A consuming read follows inference at the same index and releases any
+        queued tensor for a cached prediction. The first-frame preview can read
+        without consuming it.
+        """
+        if index < 0 or index >= len(self):
+            raise IndexError(index)
+        with self._condition:
+            originals = self._original_frames
+            if originals is None:
+                raise RuntimeError("this frame source does not retain original frames")
+            while True:
+                self._raise_if_unavailable_locked()
+                original = originals.get(index)
+                if original is not None:
+                    if consume:
+                        del originals[index]
+                        self._drop_frames_before_locked(index + 1)
+                        self._condition.notify_all()
+                    return original
+                if index < self._decode_index and self._seek_request is None:
+                    raise RuntimeError(f"original frame {index} is no longer available")
+                self._condition.wait()
+
     def stats(self) -> FrameSourceStats:
         with self._condition:
             return FrameSourceStats(
@@ -222,6 +366,8 @@ class SequentialMp4FrameSource:
             if should_join:
                 self._closed = True
                 self._frames.clear()
+                if self._original_frames is not None:
+                    self._original_frames.clear()
                 self._condition.notify_all()
         if should_join:
             self._thread.join()
@@ -230,8 +376,9 @@ class SequentialMp4FrameSource:
     def _decode_loop(self) -> None:
         decode_index = 0
         generation = 0
-        capture = self._open_capture()
+        capture: cv2.VideoCapture | None = None
         try:
+            capture = self._open_capture()
             while True:
                 seek_index: int | None = None
                 with self._condition:
@@ -265,6 +412,10 @@ class SequentialMp4FrameSource:
                     if generation != self._generation:
                         continue
                     self._frames[decode_index] = frame
+                    if self._original_frames is not None:
+                        self._original_frames[decode_index] = bgr_frame
+                        if len(self._original_frames) > self._capacity + 2:
+                            self._original_frames.popitem(last=False)
                     self._decoded_frames += 1
                     self._maximum_depth = max(
                         self._maximum_depth, len(self._frames)
@@ -277,22 +428,13 @@ class SequentialMp4FrameSource:
                 self._exception = error
                 self._condition.notify_all()
         finally:
-            capture.release()
+            if capture is not None:
+                capture.release()
 
     def _normalize_frame(self, bgr_frame: np.ndarray) -> torch.Tensor:
-        resized_bgr = cv2.resize(
-            bgr_frame,
-            (self._image_size, self._image_size),
-            interpolation=cv2.INTER_LINEAR,
+        normalized = _normalize_bgr_frame(
+            bgr_frame, self._image_size, self._img_mean, self._img_std
         )
-        rgb_frame = cv2.cvtColor(resized_bgr, cv2.COLOR_BGR2RGB)
-        normalized = (
-            torch.from_numpy(rgb_frame)
-            .permute(2, 0, 1)
-            .to(dtype=torch.float32)
-            .div_(255.0)
-        )
-        normalized.sub_(self._img_mean).div_(self._img_std)
         return normalized.pin_memory() if self._pin_memory else normalized
 
     def _open_capture(self) -> cv2.VideoCapture:
@@ -331,6 +473,8 @@ class SequentialMp4FrameSource:
     def _request_seek_locked(self, index: int) -> None:
         self._generation += 1
         self._frames.clear()
+        if self._original_frames is not None:
+            self._original_frames.clear()
         self._seek_request = (index, self._generation)
         self._seek_count += 1
         self._condition.notify_all()
@@ -570,10 +714,13 @@ def create_video_frame_source(
     img_std: RgbStd = (0.229, 0.224, 0.225),
     async_loading_frames: bool = False,
     compute_device: torch.device = torch.device("cuda"),
+    retain_original_frames: bool = False,
 ) -> FrameSource:
     is_mp4_input = isinstance(video_path, bytes) or os.path.splitext(video_path)[
         -1
     ] in (".mp4", ".MP4")
+    if retain_original_frames and (loading_mode != "lazy" or not is_mp4_input):
+        raise ValueError("retaining original frames requires lazy MP4 input")
     if loading_mode == "lazy":
         if is_mp4_input:
             return SequentialMp4FrameSource(
@@ -586,6 +733,7 @@ def create_video_frame_source(
                 # host memory over long videos. A bounded GPU stager must own and reuse
                 # pinned buffers instead of making them part of the decoder queue.
                 pin_memory=False,
+                retain_original_frames=retain_original_frames,
             )
         if isinstance(video_path, str) and os.path.isdir(video_path):
             return SequentialImageDirectoryFrameSource(
@@ -653,3 +801,30 @@ def _preprocessing_identity(
     image_size: int, img_mean: RgbMean, img_std: RgbStd
 ) -> str:
     return f"opencv-rgb-square-{image_size}:mean={img_mean}:std={img_std}"
+
+
+def _bgr_dimensions(bgr_frame: np.ndarray) -> tuple[int, int]:
+    if bgr_frame.ndim != 3 or bgr_frame.shape[2] != 3 or bgr_frame.dtype != np.uint8:
+        raise ValueError("a live frame must be a uint8 BGR image with three channels")
+    height, width = bgr_frame.shape[:2]
+    if height <= 0 or width <= 0:
+        raise ValueError("a live frame must have positive dimensions")
+    return height, width
+
+
+def _normalize_bgr_frame(
+    bgr_frame: np.ndarray,
+    image_size: int,
+    img_mean: torch.Tensor,
+    img_std: torch.Tensor,
+) -> torch.Tensor:
+    """Match the MP4 path's resize, RGB conversion, and ImageNet normalization."""
+    resized_bgr = cv2.resize(
+        bgr_frame, (image_size, image_size), interpolation=cv2.INTER_LINEAR
+    )
+    rgb_frame = cv2.cvtColor(resized_bgr, cv2.COLOR_BGR2RGB)
+    normalized = (
+        torch.from_numpy(rgb_frame).permute(2, 0, 1).to(dtype=torch.float32).div_(255.0)
+    )
+    normalized.sub_(img_mean).div_(img_std)
+    return normalized

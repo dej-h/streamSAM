@@ -3,6 +3,7 @@ from __future__ import annotations
 import threading
 import time
 from collections import deque
+from collections.abc import Callable
 from dataclasses import dataclass
 from types import TracebackType
 from typing import Final, Literal
@@ -235,6 +236,30 @@ class GpuFrameStager:
         # has completed on the transfer stream.
         torch.cuda.current_stream(self._device).wait_event(slot.copy_finished_event)
         return GpuFrameLease(self, slot)
+
+    def restart_forward_prefetch(self, rewind_source: Callable[[], bool]) -> None:
+        """Drain outstanding reads and discard ready slots if the source seeks."""
+        with self._condition:
+            while True:
+                self._raise_worker_error_locked()
+                if self._closed:
+                    raise RuntimeError("GPU frame stager is closed")
+                if not self._pending_indices and all(
+                    slot.state != "staging" for slot in self._slots
+                ):
+                    break
+                self._condition.wait()
+            if rewind_source():
+                # A ready CUDA tensor from the previous pass can outlive its
+                # original BGR frame. Force its next acquisition through the decoder.
+                for slot in self._slots:
+                    if slot.state in ("ready", "failed"):
+                        self._prepare_slot_for_write(slot, slot.state)
+                        slot.state = "free"
+                        slot.frame_idx = None
+                        slot.source_error = None
+            self._last_acquired_index = None
+            self._prefetch_direction = 1
 
     def close(self) -> None:
         with self._condition:

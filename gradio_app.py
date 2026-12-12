@@ -6,6 +6,7 @@
 
 import copy
 import os
+from contextlib import ExitStack
 from datetime import datetime
 
 import gradio as gr
@@ -163,48 +164,36 @@ def preprocess_video_in(video_path, session_state):
             session_state,
         )
 
-    capture = cv2.VideoCapture(video_path)
-    if not capture.isOpened():
-        raise gr.Error("Could not open the input video.")
     try:
-        fps = float(capture.get(cv2.CAP_PROP_FPS))
-        if fps <= 0:
-            fps = 30.0
-        reported_frame_count = int(capture.get(cv2.CAP_PROP_FRAME_COUNT))
-        ok, first_frame_bgr = capture.read()
-    finally:
-        capture.release()
-    if not ok:
-        raise gr.Error("The input video contains no decodable frames.")
+        with ExitStack() as cleanup:
+            inference_state = predictor.init_state(
+                video_path=video_path,
+                offload_video_to_cpu=True,
+                offload_state_to_cpu=True,
+                frame_loading="lazy",
+                frame_buffer_size=FRAME_BUFFER_SIZE,
+                enable_gpu_frame_staging=DEVICE == "cuda",
+                gpu_frame_staging_slots=GPU_STAGING_SLOTS,
+                retain_original_frames=True,
+            )
+            cleanup.callback(predictor.close_video_source, inference_state)
+            frame_source = predictor.start_sequential_annotation(inference_state)
+            metadata = frame_source.metadata
+            first_frame = cv2.cvtColor(
+                frame_source.original_frame(0, consume=False), cv2.COLOR_BGR2RGB
+            )
 
-    previous_state = session_state.get("inference_state")
-    if previous_state is not None:
-        predictor.close_video_source(previous_state)
-        predictor.reset_state(previous_state)
-    cleanup_temp_chunks(session_state)
+            previous_state = session_state.get("inference_state")
+            cleanup_temp_chunks(session_state)
+            if previous_state is not None:
+                predictor.reset_state(previous_state)
+            cleanup.pop_all()
+    except (OSError, RuntimeError, ValueError) as error:
+        raise gr.Error("Could not prepare the input video.") from error
 
-    inference_state = predictor.init_state(
-        video_path=video_path,
-        offload_video_to_cpu=True,
-        offload_state_to_cpu=True,
-        frame_loading="lazy",
-        frame_buffer_size=FRAME_BUFFER_SIZE,
-        enable_gpu_frame_staging=DEVICE == "cuda",
-        gpu_frame_staging_slots=GPU_STAGING_SLOTS,
-    )
-    metadata = inference_state["frame_source"].metadata
-    if reported_frame_count > 0 and reported_frame_count != metadata.frame_count:
-        predictor.close_video_source(inference_state)
-        raise gr.Error(
-            "Video frame-count metadata changed while initializing the stream: "
-            f"OpenCV reported {reported_frame_count}, streamSAM reported "
-            f"{metadata.frame_count}."
-        )
-
-    first_frame = cv2.cvtColor(first_frame_bgr, cv2.COLOR_BGR2RGB)
     session_state["first_frame"] = copy.deepcopy(first_frame)
     session_state["video_path"] = video_path
-    session_state["video_fps"] = fps
+    session_state["video_fps"] = metadata.fps
     session_state["video_frame_count"] = metadata.frame_count
     session_state["video_frame_size"] = (
         metadata.video_width,
@@ -220,7 +209,6 @@ def preprocess_video_in(video_path, session_state):
         f"{FRAME_BUFFER_SIZE}, GPU slots {GPU_STAGING_SLOTS}."
     )
     return [
-        gr.update(open=False),
         gr.update(open=False),
         first_frame,
         None,
@@ -320,32 +308,40 @@ def propagate_to_all(video_in, session_state):
     if fps is None or fps <= 0:
         fps = 30.0
 
-    unique_id = datetime.now().strftime("%Y%m%d%H%M%S")
+    unique_id = datetime.now().strftime("%Y%m%d%H%M%S%f")
     output_path = os.path.join(
         tempfile.gettempdir(), f"output_video_{unique_id}.mp4"
     )
+    frame_source = predictor.start_sequential_annotation(inference_state)
     writer = BoundedVideoMaskWriter(
-        input_path=video_path,
+        input_path=None,
         output_path=output_path,
         fps=fps,
         frame_size=frame_size,
         expected_frame_count=frame_count,
         expected_object_ids=(OBJ_ID,),
         capacity=OUTPUT_QUEUE_SIZE,
+        encode_h264=True,
     )
 
+    predictions = predictor.propagate_in_video(inference_state)
     try:
-        for frame_idx, object_ids, mask_logits in predictor.propagate_in_video(
-            inference_state
-        ):
+        for frame_idx, object_ids, mask_logits in predictions:
             masks = (mask_logits > 0.0).detach().cpu().numpy()
             if masks.ndim == 4 and masks.shape[1] == 1:
                 masks = masks[:, 0]
-            writer.submit(frame_idx, tuple(object_ids), masks)
+            writer.submit(
+                frame_idx,
+                tuple(object_ids),
+                masks,
+                frame_bgr=frame_source.original_frame(frame_idx),
+            )
         writer_stats = writer.close()
     except BaseException:
         writer.abort()
         raise
+    finally:
+        predictions.close()
 
     session_state["last_output_writer_stats"] = writer_stats
     print(
@@ -418,23 +414,7 @@ with gr.Blocks() as demo:
 
                 output_video = gr.Video(visible=False)
 
-    # When new video is uploaded
-    video_in.upload(
-        fn=preprocess_video_in,
-        inputs=[
-            video_in,
-            session_state,
-        ],
-        outputs=[
-            video_in_drawer,  # Accordion to hide uploaded video player
-            points_map,  # Image component where we add new tracking points
-            output_image,
-            output_video,
-            session_state,
-        ],
-        queue=False,
-    )
-
+    # Both a browser upload and example selection change the video value.
     video_in.change(
         fn=preprocess_video_in,
         inputs=[

@@ -31,6 +31,8 @@ from sam2.utils.misc import concat_points, fill_holes_in_mask_scores
 from sam2.utils.video_stream import (
     FrameLoadingMode,
     FrameSource,
+    LiveVideoFrameSource,
+    SequentialMp4FrameSource,
     create_video_frame_source,
     validate_frame_source,
 )
@@ -143,20 +145,30 @@ class SAM2VideoPredictor(SAM2Base):
         gpu_frame_staging_slots: int = DEFAULT_GPU_STAGING_SLOT_COUNT,
         enable_concurrent_image_encoder: bool = False,
         gpu_stage_profiler: GpuStageProfiler | None = None,
+        retain_original_frames: bool = False,
         *,
         frame_source: FrameSource | None = None,
+        preserve_first_frame_features: bool = False,
     ):
         """Initialize from exactly one video path or normalized frame source.
 
         Once exclusive input validation succeeds, the predictor owns the source
         and closes it on initialization failure or ``close_video_source``.
-        Caller-owned backing storage must outlive the source.
+        Caller-owned backing storage must outlive the source. Set
+        ``retain_original_frames`` for an ordered annotation pass on a lazy MP4.
+        The caller must consume one original for each prediction.
         """
         if (video_path is None) == (frame_source is None):
             raise ValueError("provide exactly one of video_path and frame_source")
         inference_state = {"frame_source": frame_source}
         with contextlib.ExitStack() as cleanup:
             cleanup.callback(self.close_video_source, inference_state)
+            if retain_original_frames and (
+                enable_concurrent_image_encoder or frame_source is not None
+            ):
+                raise ValueError(
+                    "retaining original frames requires a video path and sequential image encoding"
+                )
             compute_device = self.device  # device of the model
             if frame_loading == "lazy":
                 offload_video_to_cpu = True
@@ -169,6 +181,7 @@ class SAM2VideoPredictor(SAM2Base):
                     loading_mode=frame_loading,
                     buffer_capacity=frame_buffer_size,
                     async_loading_frames=async_loading_frames,
+                    retain_original_frames=retain_original_frames,
                     compute_device=compute_device,
                 )
             inference_state["frame_source"] = frame_source
@@ -262,9 +275,37 @@ class SAM2VideoPredictor(SAM2Base):
                 else 0
             )
             # Warm up the visual backbone and cache the image feature on frame 0
-            self._get_image_feature(inference_state, frame_idx=0, batch_size=1)
+            if preserve_first_frame_features:
+                self._get_image_feature(
+                    inference_state, frame_idx=0, batch_size=1, preserve_compiled_outputs=True
+                )
+            else:
+                self._get_image_feature(inference_state, frame_idx=0, batch_size=1)
             cleanup.pop_all()
             return inference_state
+
+    def init_live_state(
+        self,
+        frame_source: LiveVideoFrameSource,
+        *,
+        offload_state_to_cpu: bool = True,
+        enable_gpu_frame_staging: bool = True,
+        gpu_frame_staging_slots: int = DEFAULT_GPU_STAGING_SLOT_COUNT,
+        preserve_first_frame_features: bool = False,
+    ):
+        """Initialize from a source that grows one accepted frame at a time.
+
+        The caller updates the processed frame count before each single-frame
+        propagation. The fixed-length image feature pipeline remains disabled.
+        """
+        return self.init_state(
+            frame_source=frame_source,
+            offload_state_to_cpu=offload_state_to_cpu,
+            frame_loading="lazy",
+            enable_gpu_frame_staging=enable_gpu_frame_staging,
+            gpu_frame_staging_slots=gpu_frame_staging_slots,
+            preserve_first_frame_features=preserve_first_frame_features,
+        )
 
     @staticmethod
     def _forward_retention(inference_state) -> ForwardHistoryRetention | None:
@@ -334,14 +375,28 @@ class SAM2VideoPredictor(SAM2Base):
         retention.maximum_non_conditioning_frames = max(
             retention.maximum_non_conditioning_frames, len(inference_state["output_dict"]["non_cond_frame_outputs"]))
 
+    def start_sequential_annotation(
+        self, inference_state: dict[str, object]
+    ) -> SequentialMp4FrameSource:
+        """Prepare the shared decoder for an annotation pass starting at frame zero."""
+        frame_source = inference_state.get("frame_source")
+        if not isinstance(frame_source, SequentialMp4FrameSource):
+            raise ValueError("sequential annotation requires a lazy video source")
+        frame_stager = inference_state.get("frame_stager")
+        if isinstance(frame_stager, GpuFrameStager):
+            frame_stager.restart_forward_prefetch(frame_source.rewind_original_frames)
+        else:
+            frame_source.rewind_original_frames()
+        return frame_source
+
     def close_video_source(self, inference_state) -> None:
         """Attempt every cleanup, even if an earlier CUDA cleanup fails."""
         with contextlib.ExitStack() as cleanup:
             # Register in reverse dependency order: stop feature production,
             # release its active lease, then close staging and CPU decoding.
-            frame_source = inference_state.get("frame_source")
-            if isinstance(frame_source, FrameSource):
-                cleanup.callback(frame_source.close)
+            close_frame_source = getattr(inference_state.get("frame_source"), "close", None)
+            if callable(close_frame_source):
+                cleanup.callback(close_frame_source)
             frame_stager = inference_state.get("frame_stager")
             if isinstance(frame_stager, GpuFrameStager):
                 cleanup.callback(frame_stager.close)
@@ -423,8 +478,14 @@ class SAM2VideoPredictor(SAM2Base):
         clear_old_points=True,
         normalize_coords=True,
         box=None,
+        *,
+        tracking_projection: bool = False,
     ):
-        """Add new points to a frame."""
+        """Add new points to a frame.
+
+        A frozen-frame preview can request the same final projection used by
+        tracking while keeping the prompt output out of temporal memory.
+        """
         self._validate_forward_prompt(inference_state, frame_idx, obj_id)
         obj_idx = self._obj_id_to_idx(inference_state, obj_id)
         point_inputs_per_frame = inference_state["point_inputs_per_obj"][obj_idx]
@@ -550,10 +611,11 @@ class SAM2VideoPredictor(SAM2Base):
             frame_idx,
             is_cond=is_cond,
             run_mem_encoder=False,
-            consolidate_at_video_res=True,
+            consolidate_at_video_res=not tracking_projection,
         )
+        projected_key = "pred_masks" if tracking_projection else "pred_masks_video_res"
         _, video_res_masks = self._get_orig_video_res_output(
-            inference_state, consolidated_out["pred_masks_video_res"]
+            inference_state, consolidated_out[projected_key]
         )
         return frame_idx, obj_ids, video_res_masks
 
@@ -920,6 +982,7 @@ class SAM2VideoPredictor(SAM2Base):
             start_frame_idx=start_frame_idx,
             max_frame_num_to_track=max_frame_num_to_track,
             reverse=reverse,
+            expose_geometry=False,
         )
         try:
             for prediction in predictions:
@@ -939,6 +1002,9 @@ class SAM2VideoPredictor(SAM2Base):
         start_frame_idx: int | None = None,
         max_frame_num_to_track: int | None = None,
         reverse: bool = False,
+        show_progress: bool = True,
+        *,
+        expose_geometry: bool = True,
     ) -> Generator[VideoFramePrediction, None, None]:
         """Yield each mask before it is committed to temporal memory.
 
@@ -989,7 +1055,9 @@ class SAM2VideoPredictor(SAM2Base):
             )
             processing_order = range(start_frame_idx, end_frame_idx + 1)
 
-        for frame_idx in tqdm(processing_order, desc="propagate in video"):
+        for frame_idx in tqdm(
+            processing_order, desc="propagate in video", disable=not show_progress
+        ):
             if retention is not None:
                 if retention.policy != self._forward_policy(retention.policy.max_objects):
                     raise RuntimeError("memory selector settings changed after retention was configured")
@@ -1055,6 +1123,16 @@ class SAM2VideoPredictor(SAM2Base):
             object_score_logits = current_out["object_score_logits"]
             if not isinstance(object_score_logits, torch.Tensor):
                 raise TypeError("pending frame has invalid object-score logits")
+            exposed_score = None
+            if expose_geometry:
+                if memory_already_encoded:
+                    exposed_score = object_score_logits.clone()
+                else:
+                    exposed_score = _store_inference_tensor(
+                        object_score_logits, inference_state["storage_device"]
+                    )
+                    if exposed_score is object_score_logits:
+                        exposed_score = exposed_score.clone()
             prediction = VideoFramePrediction(
                 frame_idx=frame_idx,
                 object_ids=object_ids,
@@ -1062,10 +1140,10 @@ class SAM2VideoPredictor(SAM2Base):
                 _commit_token=token,
                 memory_mask_logits=(
                     pred_masks_high_res.clone()
-                    if pred_masks_high_res is not None
+                    if expose_geometry and pred_masks_high_res is not None
                     else None
                 ),
-                object_score_logits=object_score_logits.clone(),
+                object_score_logits=exposed_score,
             )
             try:
                 yield prediction
@@ -1398,6 +1476,12 @@ class SAM2VideoPredictor(SAM2Base):
                 )
             current_out["maskmem_features"] = maskmem_features
             current_out["maskmem_pos_enc"] = maskmem_pos_enc
+            if not pending.memory_already_encoded:
+                # The prediction keeps its score on the compute device until
+                # memory encoding consumes it. Apply the storage policy on commit.
+                current_out["object_score_logits"] = _store_inference_tensor(
+                    object_score_logits, inference_state["storage_device"]
+                )
 
         output_dict = inference_state["output_dict"]
         output_dict[active.storage_key][active.frame_idx] = current_out
@@ -1556,7 +1640,9 @@ class SAM2VideoPredictor(SAM2Base):
         inference_state["frames_already_tracked"].clear()
         inference_state["select_available_non_cond_memories"] = False
 
-    def _get_image_feature(self, inference_state, frame_idx, batch_size):
+    def _get_image_feature(
+        self, inference_state, frame_idx, batch_size, *, preserve_compiled_outputs: bool = False
+    ):
         """Compute the image features on a given frame."""
         # Look up in the cache first
         image, backbone_out = inference_state["cached_features"].get(
@@ -1582,7 +1668,7 @@ class SAM2VideoPredictor(SAM2Base):
                 )
                 with profile_context:
                     encoded_feature = self._encode_image_feature(
-                        inference_state, frame_idx
+                        inference_state, frame_idx, preserve_compiled_outputs=preserve_compiled_outputs
                     )
             image = encoded_feature.image
             backbone_out = encoded_feature.backbone_out
@@ -1632,9 +1718,8 @@ class SAM2VideoPredictor(SAM2Base):
                 )
             backbone_out = self.forward_image(image)
             if preserve_compiled_outputs:
-                # torch.compile may use CUDAGraph output buffers that are overwritten
-                # by the next invocation. Concurrent prefetch keeps the current frame's
-                # features live, so publish independently owned tensors instead.
+                # Concurrent prefetch and frozen previews can outlive the next
+                # encoder call, which may overwrite compiled CUDA graph buffers.
                 backbone_out = {
                     "backbone_fpn": [
                         tensor.clone() for tensor in backbone_out["backbone_fpn"]
@@ -1738,7 +1823,9 @@ class SAM2VideoPredictor(SAM2Base):
         # them with the rest of the inference state so long videos do not grow VRAM;
         # memory attention moves only its bounded selected pointer window to CUDA.
         obj_ptr = _store_inference_tensor(current_out["obj_ptr"], storage_device)
-        object_score_logits = _store_inference_tensor(current_out["object_score_logits"], storage_device)
+        object_score_logits = current_out["object_score_logits"]
+        if not retain_high_res_masks:
+            object_score_logits = _store_inference_tensor(object_score_logits, storage_device)
         # make a compact version of this frame's output to reduce the state size
         compact_current_out = {
             "maskmem_features": maskmem_features,
