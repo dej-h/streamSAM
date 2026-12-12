@@ -58,6 +58,11 @@ class RtspFrameReader:
     This reader ends an epoch on a failed open or read. Callers start a new
     reader and predictor session after a disconnect, so temporal state is never
     silently carried across a camera gap.
+
+    Decoder timeouts use OpenCV's defaults unless explicitly overridden.
+    ``read()`` waits for a frame or decoder termination; an optional caller
+    timeout limits only that wait. ``close()`` joins the decoder worker and
+    can wait for an in-progress backend operation to finish.
     """
 
     def __init__(
@@ -65,16 +70,17 @@ class RtspFrameReader:
         url: str,
         *,
         capacity: int = 4,
-        open_timeout_seconds: float = 5.0,
-        read_timeout_seconds: float = 5.0,
+        open_timeout_seconds: float | None = None,
+        read_timeout_seconds: float | None = None,
         capture_factory: CaptureFactory = cv2.VideoCapture,
     ) -> None:
         if urlsplit(url).scheme not in ("rtsp", "rtsps"):
             raise ValueError("RTSP URL must use rtsp:// or rtsps://")
         if capacity <= 0:
             raise ValueError("RTSP queue capacity must be positive")
-        if open_timeout_seconds <= 0 or read_timeout_seconds <= 0:
-            raise ValueError("RTSP open and read timeouts must be positive")
+        for timeout in (open_timeout_seconds, read_timeout_seconds):
+            if timeout is not None and (not math.isfinite(timeout) or timeout <= 0):
+                raise ValueError("RTSP timeouts must be finite and positive")
         self._url = url
         self._capacity = capacity
         self._open_timeout_seconds = open_timeout_seconds
@@ -93,10 +99,14 @@ class RtspFrameReader:
         )
         self._worker.start()
 
-    def read(self, timeout_seconds: float) -> CapturedFrame:
-        if timeout_seconds <= 0:
-            raise ValueError("read timeout must be positive")
-        deadline = time.monotonic() + timeout_seconds
+    def read(self, timeout_seconds: float | None = None) -> CapturedFrame:
+        if timeout_seconds is not None and (
+            not math.isfinite(timeout_seconds) or timeout_seconds <= 0
+        ):
+            raise ValueError("read timeout must be finite and positive")
+        deadline = (
+            None if timeout_seconds is None else time.monotonic() + timeout_seconds
+        )
         with self._condition:
             while not self._frames:
                 if self._closed:
@@ -105,8 +115,8 @@ class RtspFrameReader:
                     raise RtspDisconnected("RTSP decoder failed") from None
                 if self._disconnected:
                     raise RtspDisconnected("RTSP stream disconnected")
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
+                remaining = None if deadline is None else deadline - time.monotonic()
+                if remaining is not None and remaining <= 0:
                     raise TimeoutError("no RTSP frame arrived before the read timeout")
                 self._condition.wait(remaining)
             newest = self._frames.pop()
@@ -134,13 +144,7 @@ class RtspFrameReader:
             self._dropped_frames += len(self._frames)
             self._frames.clear()
             self._condition.notify_all()
-        self._worker.join(
-            timeout=self._open_timeout_seconds + self._read_timeout_seconds + 1.0
-        )
-        if self._worker.is_alive():
-            raise RuntimeError(
-                "RTSP decoder did not stop within its configured timeouts"
-            )
+        self._worker.join()
 
     def __enter__(self) -> RtspFrameReader:
         return self
@@ -156,15 +160,25 @@ class RtspFrameReader:
     def _decode_loop(self) -> None:
         capture: VideoCaptureLike | None = None
         try:
+            parameters: list[int] = []
+            if self._open_timeout_seconds is not None:
+                parameters.extend(
+                    [
+                        cv2.CAP_PROP_OPEN_TIMEOUT_MSEC,
+                        int(self._open_timeout_seconds * 1000),
+                    ]
+                )
+            if self._read_timeout_seconds is not None:
+                parameters.extend(
+                    [
+                        cv2.CAP_PROP_READ_TIMEOUT_MSEC,
+                        int(self._read_timeout_seconds * 1000),
+                    ]
+                )
             capture = self._capture_factory(
                 self._url,
                 cv2.CAP_FFMPEG,
-                [
-                    cv2.CAP_PROP_OPEN_TIMEOUT_MSEC,
-                    int(self._open_timeout_seconds * 1000),
-                    cv2.CAP_PROP_READ_TIMEOUT_MSEC,
-                    int(self._read_timeout_seconds * 1000),
-                ],
+                parameters,
             )
             if not capture.isOpened():
                 raise RtspDisconnected("RTSP stream could not be opened")

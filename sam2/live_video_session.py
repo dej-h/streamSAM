@@ -76,14 +76,48 @@ class LiveVideoSession:
 
     def prompt_point(self, x: float, y: float, *, obj_id: int = 1) -> LiveMaskResult:
         """Prompt the first camera frame in its original pixel coordinates."""
+        return self.prompt_points(np.array([[x, y]], dtype=np.float32), obj_id=obj_id)
+
+    def prompt_points(
+        self,
+        points: NDArray[np.float32],
+        *,
+        obj_id: int = 1,
+        mask: NDArray[np.bool_] | None = None,
+    ) -> LiveMaskResult:
+        """Prompt one object with positive (x, y) points on the first frame.
+
+        An optional full-resolution boolean mask provides a spatial estimate
+        for point-based refinement. Dense positive point sets need this shape
+        context to avoid overwhelming the sparse prompt decoder. The mask is
+        a decoder hint; it does not restore temporal state from another session.
+        """
         self._require_unprompted()
+        points = np.asarray(points, dtype=np.float32)
+        if points.ndim != 2 or points.shape[1] != 2 or not len(points):
+            raise ValueError("points must have shape (N, 2) with at least one point")
+        if not np.isfinite(points).all():
+            raise ValueError("points must contain finite coordinates")
+        if mask is not None and (
+            mask.dtype != np.bool_ or mask.shape != self._current_frame.bgr.shape[:2]
+        ):
+            raise ValueError(
+                "mask must be boolean and match the first frame dimensions"
+            )
         try:
+            if mask is not None:
+                self._predictor.add_new_mask(
+                    inference_state=self._state,
+                    frame_idx=0,
+                    obj_id=obj_id,
+                    mask=mask,
+                )
             self._predictor.add_new_points_or_box(
                 inference_state=self._state,
                 frame_idx=0,
                 obj_id=obj_id,
-                points=np.array([[x, y]], dtype=np.float32),
-                labels=np.array([1], dtype=np.int32),
+                points=points,
+                labels=np.ones(len(points), dtype=np.int32),
             )
         except BaseException:
             self._failed = True

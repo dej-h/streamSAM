@@ -12,10 +12,12 @@ from typing import Sequence
 
 import cv2
 import numpy as np
+from numpy.typing import NDArray
 import torch
 
 from sam2.build_sam import build_sam2_video_predictor
 from sam2.live_video_session import LiveMaskResult, LiveVideoSession
+from sam2.utils.mask_prompts import sample_mask_interior_points
 from sam2.utils.rtsp_stream import RtspDisconnected, RtspFrameReader, RtspReaderStats
 from sam2.utils.video_stream import LiveResolutionChanged
 
@@ -33,14 +35,30 @@ def parse_arguments(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--max-frames", type=int)
     parser.add_argument("--mask-directory", type=Path)
     parser.add_argument("--queue-capacity", type=int, default=4)
-    parser.add_argument("--open-timeout-seconds", type=float, default=5.0)
-    parser.add_argument("--read-timeout-seconds", type=float, default=5.0)
+    parser.add_argument(
+        "--open-timeout-seconds",
+        type=float,
+        help="Override the OpenCV connection-open timeout in seconds",
+    )
+    parser.add_argument(
+        "--read-timeout-seconds",
+        type=float,
+        help="Override the OpenCV decoder-read timeout in seconds",
+    )
     parser.add_argument("--reconnect-attempts", type=int, default=0)
+    parser.add_argument(
+        "--reconnect-points",
+        type=int,
+        default=64,
+        help="Maximum interior points used to refine the last mask after reconnect",
+    )
     arguments = parser.parse_args(argv)
     if arguments.max_frames is not None and arguments.max_frames <= 0:
         parser.error("--max-frames must be positive")
     if arguments.reconnect_attempts < 0:
         parser.error("--reconnect-attempts must not be negative")
+    if arguments.reconnect_points <= 0:
+        parser.error("--reconnect-points must be positive")
     return arguments
 
 
@@ -89,6 +107,7 @@ def main(argv: Sequence[str] | None = None) -> None:
     processed_total = 0
     epoch = 0
     reconnects = 0
+    last_mask: NDArray[np.bool_] | None = None
     with torch.inference_mode(), torch.autocast("cuda", dtype=torch.bfloat16):
         while arguments.max_frames is None or processed_total < arguments.max_frames:
             try:
@@ -98,23 +117,36 @@ def main(argv: Sequence[str] | None = None) -> None:
                     open_timeout_seconds=arguments.open_timeout_seconds,
                     read_timeout_seconds=arguments.read_timeout_seconds,
                 ) as reader:
-                    first_frame = reader.read(arguments.read_timeout_seconds)
+                    first_frame = reader.read()
                     with LiveVideoSession(predictor, first_frame) as session:
-                        result = session.prompt_point(*arguments.point)
-                        report_frame(
-                            result,
-                            epoch=epoch,
-                            reader_stats=reader.stats(),
-                            retained_outputs=session.retained_output_count,
-                            mask_directory=arguments.mask_directory,
-                        )
-                        processed_total += 1
-                        while (
-                            arguments.max_frames is None
-                            or processed_total < arguments.max_frames
-                        ):
-                            frame = reader.read(arguments.read_timeout_seconds)
-                            result = session.track(frame)
+                        if processed_total == 0:
+                            result = session.prompt_point(*arguments.point)
+                        else:
+                            if last_mask is None:
+                                raise RuntimeError(
+                                    "cannot reconnect without a foreground mask"
+                                )
+                            height, width = first_frame.bgr.shape[:2]
+                            mask = (
+                                last_mask
+                                if last_mask.shape == (height, width)
+                                else cv2.resize(
+                                    last_mask.astype(np.uint8),
+                                    (width, height),
+                                    interpolation=cv2.INTER_NEAREST,
+                                ).astype(bool)
+                            )
+                            points = sample_mask_interior_points(
+                                mask, max_points=arguments.reconnect_points
+                            )
+                            if not len(points):
+                                raise RuntimeError(
+                                    "last foreground mask is empty at the new resolution"
+                                )
+                            result = session.prompt_points(points, mask=mask)
+                        while True:
+                            if result.masks[0].any():
+                                last_mask = result.masks[0]
                             report_frame(
                                 result,
                                 epoch=epoch,
@@ -123,6 +155,13 @@ def main(argv: Sequence[str] | None = None) -> None:
                                 mask_directory=arguments.mask_directory,
                             )
                             processed_total += 1
+                            if (
+                                arguments.max_frames is not None
+                                and processed_total >= arguments.max_frames
+                            ):
+                                break
+                            frame = reader.read()
+                            result = session.track(frame)
                 return
             except (RtspDisconnected, TimeoutError, LiveResolutionChanged) as error:
                 if reconnects >= arguments.reconnect_attempts:

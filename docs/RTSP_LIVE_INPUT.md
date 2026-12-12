@@ -25,9 +25,39 @@ when set, it writes one PNG per frame under an epoch directory. Use
 
 The example accepts `--reconnect-attempts N`. On a disconnect, read timeout, or
 resolution change, it closes the current session, opens a new reader, and
-applies the configured point to the first frame of a new epoch. It does not
-carry temporal state across a gap. Retries use a capped delay of 1, 2, 4, then
-8 seconds. The default is zero retries.
+prompts the first frame of a new epoch from the last nonempty segmentation.
+The initial `--point` is used only before any frames have been processed. It
+does not carry temporal state across a gap. Retries use a capped delay of 1,
+2, 4, then 8 seconds. The default is zero retries.
+
+Reconnect prompts contain up to 64 positive points; `--reconnect-points N`
+sets that budget. Points are drawn from the interior of each connected mask
+region, using distance from its boundary rather than a geometric centroid.
+This keeps points inside masks with holes and preserves coverage of thin,
+disconnected fragments. Larger regions share the remaining points in
+proportion to their area. If regions outnumber the budget, the largest are
+represented. The mask is resized with nearest-neighbor interpolation when
+the new frame reports different dimensions.
+
+The last mask supplies a spatial estimate to SAM's mask decoder, which then
+refines it using the interior points and the new frame. This shape context
+keeps dense positive point sets from overwhelming the sparse prompt decoder.
+
+The points describe the last nonempty mask's location. They do not estimate
+motion during the gap or independently identify an object at a new location.
+If no foreground mask has been obtained, reconnecting stops rather than
+reusing the initial click.
+
+The example and `RtspFrameReader` use OpenCV's connection-open and decoder-read
+timeouts. No timeout parameters are passed to the backend unless explicitly
+requested with `--open-timeout-seconds` or `--read-timeout-seconds`. OpenCV
+4.10's FFmpeg backend defaults both to
+[30 seconds](https://github.com/opencv/opencv/blob/4.10.0/modules/videoio/src/cap_ffmpeg_impl.hpp#L242-L243).
+`reader.read()` waits for a frame or for the decoder to stop; applications can
+set a separate caller deadline with `reader.read(timeout_seconds=...)`.
+Closing the reader waits for an in-progress decoder operation to finish under
+the backend's timeout policy. Streams with long keyframe intervals may need a
+larger timeout when joining between keyframes.
 
 For an application that supplies its own prompt or output sink, use the two
 modules directly:
@@ -37,17 +67,21 @@ from sam2.live_video_session import LiveVideoSession
 from sam2.utils.rtsp_stream import RtspFrameReader
 
 with RtspFrameReader(camera_url) as reader:
-    first = reader.read(timeout_seconds=5)
+    first = reader.read()
     with LiveVideoSession(predictor, first) as session:
         result = session.prompt_point(480, 270)
         consume(result.masks, result.object_ids)
         while True:
-            result = session.track(reader.read(timeout_seconds=5))
+            result = session.track(reader.read())
             consume(result.masks, result.object_ids)
 ```
 
-`prompt_box((x0, y0, x1, y1))` is also available for the first frame. The
-session needs a predictor built with `build_sam2_video_predictor`. The example
+`prompt_box((x0, y0, x1, y1))` and `prompt_points(points)` are also available
+for the first frame. `points` is an `(N, 2)` float32 array of positive pixel
+coordinates for one object. The session needs a predictor built with
+`build_sam2_video_predictor`. Pass `mask=previous_mask` to `prompt_points` to
+refine a full-resolution boolean mask with the new frame and point prompts.
+The example
 uses CUDA, which is the path exercised here. The caller owns
 `torch.inference_mode()` and its desired autocast context, as shown in the
 example script.
@@ -78,7 +112,8 @@ value excludes camera capture and network transport.
 ## Current scope and checks
 
 The example tracks one object from a first-frame point. The Python session
-also accepts a first-frame box. It emits mask arrays or optional PNG files;
+also accepts a first-frame box or multiple positive points, optionally refining
+a mask estimate. It emits mask arrays or optional PNG files;
 it does not publish a segmented RTSP stream. Live sessions are forward-only.
 Adding objects later, corrections to earlier frames, and state transfer across
 camera gaps are outside this first path. The finite-video API still handles
@@ -96,6 +131,13 @@ indefinite memory plateau, tracking quality after large camera gaps, or
 performance across other checkpoints. The longer soak and reliability gates
 remain in the [original proposal](LIVE_CAMERA_RTSP_PROPOSAL.md).
 
+The mask-prompt checks cover holes, concavities, thin disconnected fragments,
+image boundaries, empty masks, and a bounded point budget. The CUDA reconnect
+check moves the object before starting a fresh session and compares the
+mask-derived prompt with the original click. A local moving-scene RTSP replay
+also exercised the camera example through a disconnect after the original
+click had fallen outside the tracked object.
+
 Run the local checks from the repository root:
 
 ```bash
@@ -105,4 +147,6 @@ uv run python3 -m benchmarks.tests.live_video_contract_checks \
   --video examples/01_dog.mp4 --frame-count 200
 uv run python3 -m benchmarks.tests.live_video_contract_checks \
   --video examples/01_dog.mp4 --frame-count 48 --memory-stride 4
+uv run python3 -m benchmarks.tests.mask_prompt_contract_checks
+uv run python3 -m benchmarks.tests.live_reconnect_contract_checks
 ```

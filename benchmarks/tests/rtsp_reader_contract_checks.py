@@ -40,6 +40,8 @@ def main(argv: Sequence[str] | None = None) -> None:
         raise RuntimeError("test video needs at least five decoded frames")
 
     def open_fixture(_url: str, _backend: int, _params: list[int]) -> cv2.VideoCapture:
+        if _params:
+            raise AssertionError("default RTSP capture overrides backend timeouts")
         return cv2.VideoCapture(str(arguments.video))
 
     with RtspFrameReader(
@@ -50,7 +52,7 @@ def main(argv: Sequence[str] | None = None) -> None:
             if time.monotonic() >= deadline:
                 raise TimeoutError("fixture decoder did not finish")
             time.sleep(0.01)
-        result = reader.read(timeout_seconds=1.0)
+        result = reader.read()
         stats = reader.stats()
         if result.decoded_sequence != frame_count - 1:
             raise AssertionError("reader did not return the latest decoded frame")
@@ -59,7 +61,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         if stats.maximum_depth > 2 or stats.dropped_frames != frame_count - 1:
             raise AssertionError("reader did not bound and account for its queue")
         try:
-            reader.read(timeout_seconds=1.0)
+            reader.read()
         except RtspDisconnected:
             pass
         else:
@@ -78,6 +80,23 @@ def main(argv: Sequence[str] | None = None) -> None:
                 raise AssertionError("RTSP error exposed its camera URL") from error
         else:
             raise AssertionError("reader hid its decoder error")
+
+    configured_parameters: list[int] = []
+
+    def open_with_override(
+        _url: str, _backend: int, parameters: list[int]
+    ) -> cv2.VideoCapture:
+        configured_parameters.extend(parameters)
+        return cv2.VideoCapture(str(arguments.video))
+
+    with RtspFrameReader(
+        "rtsp://fixture/live",
+        read_timeout_seconds=2.5,
+        capture_factory=open_with_override,
+    ) as reader:
+        reader.read()
+    if configured_parameters != [cv2.CAP_PROP_READ_TIMEOUT_MSEC, 2500]:
+        raise AssertionError("a read override changed other backend defaults")
     print(
         json.dumps(
             {
