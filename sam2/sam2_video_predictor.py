@@ -1202,6 +1202,11 @@ class SAM2VideoPredictor(SAM2Base):
             if pending.storage_key != "non_cond_frame_outputs" or pending.memory_already_encoded:
                 raise ValueError("write_memory=False is only supported for non-conditioning tracking frames")
             inference_state["select_available_non_cond_memories"] = True
+            # Re-tracking can leave memory from an earlier pass on this frame.
+            # The caller rejected the frame, so later frames must not read it.
+            inference_state["output_dict"]["non_cond_frame_outputs"].pop(pending.frame_idx, None)
+            for obj_output_dict in inference_state["output_dict_per_obj"].values():
+                obj_output_dict["non_cond_frame_outputs"].pop(pending.frame_idx, None)
             inference_state["frames_already_tracked"][pending.frame_idx] = {
                 "reverse": pending.reverse
             }
