@@ -106,6 +106,7 @@ class MaskDecoder(nn.Module):
         self.dynamic_multimask_via_stability = dynamic_multimask_via_stability
         self.dynamic_multimask_stability_delta = dynamic_multimask_stability_delta
         self.dynamic_multimask_stability_thresh = dynamic_multimask_stability_thresh
+        self._output_tokens_cache = None
 
     def forward(
         self,
@@ -176,24 +177,47 @@ class MaskDecoder(nn.Module):
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         """Predicts masks. See 'forward' for more details."""
         # Concatenate output tokens
-        s = 0
-        if self.pred_obj_scores:
-            output_tokens = torch.cat(
-                [
-                    self.obj_score_token.weight,
-                    self.iou_token.weight,
-                    self.mask_tokens.weight,
-                ],
-                dim=0,
-            )
-            s = 1
-        else:
-            output_tokens = torch.cat(
-                [self.iou_token.weight, self.mask_tokens.weight], dim=0
-            )
-        output_tokens = output_tokens.unsqueeze(0).expand(
-            sparse_prompt_embeddings.size(0), -1, -1
-        )
+        s = 1 if self.pred_obj_scores else 0
+        output_tokens = None
+        if not self.training and not torch.compiler.is_compiling():
+            if self.pred_obj_scores:
+                key = (
+                    self.obj_score_token.weight.device,
+                    self.obj_score_token.weight.dtype,
+                    getattr(self.obj_score_token.weight, "_version", -1),
+                    getattr(self.iou_token.weight, "_version", -1),
+                    getattr(self.mask_tokens.weight, "_version", -1),
+                )
+            else:
+                key = (
+                    self.iou_token.weight.device,
+                    self.iou_token.weight.dtype,
+                    getattr(self.iou_token.weight, "_version", -1),
+                    getattr(self.mask_tokens.weight, "_version", -1),
+                )
+            cached = getattr(self, "_output_tokens_cache", None)
+            if cached is not None and cached[0] == key:
+                output_tokens = cached[1]
+        if output_tokens is None:
+            if self.pred_obj_scores:
+                output_tokens = torch.cat(
+                    [
+                        self.obj_score_token.weight,
+                        self.iou_token.weight,
+                        self.mask_tokens.weight,
+                    ],
+                    dim=0,
+                )
+            else:
+                output_tokens = torch.cat(
+                    [self.iou_token.weight, self.mask_tokens.weight], dim=0
+                )
+            output_tokens = output_tokens.unsqueeze(0)
+            if not self.training and not torch.compiler.is_compiling():
+                self._output_tokens_cache = (key, output_tokens)
+        batch_size = sparse_prompt_embeddings.size(0)
+        if batch_size != 1:
+            output_tokens = output_tokens.expand(batch_size, -1, -1)
         tokens = torch.cat((output_tokens, sparse_prompt_embeddings), dim=1)
 
         # Expand per-image data in batch direction to be per-mask
@@ -206,7 +230,11 @@ class MaskDecoder(nn.Module):
         assert (
             image_pe.size(0) == 1
         ), "image_pe should have size 1 in batch dim (from `get_dense_pe()`)"
-        pos_src = torch.repeat_interleave(image_pe, tokens.shape[0], dim=0)
+        pos_src = (
+            image_pe
+            if tokens.shape[0] == 1
+            else torch.repeat_interleave(image_pe, tokens.shape[0], dim=0)
+        )
         b, c, h, w = src.shape
 
         # Run the transformer

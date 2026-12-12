@@ -198,6 +198,7 @@ class SAM2Base(torch.nn.Module):
         self.spatial_perceiver = spatial_perceiver
 
         self._mem_pos_embed_cache = None
+        self._empty_prompt_cache = None
 
         # Model compilation
         self.compile_video_pipeline_enabled = compile_video_pipeline
@@ -328,6 +329,7 @@ class SAM2Base(torch.nn.Module):
         mask_inputs=None,
         high_res_features=None,
         multimask_output=False,
+        return_high_res_multimasks=True,
     ):
         """
         Forward SAM prompt encoders and mask heads.
@@ -374,41 +376,75 @@ class SAM2Base(torch.nn.Module):
         assert backbone_features.size(2) == self.sam_image_embedding_size
         assert backbone_features.size(3) == self.sam_image_embedding_size
 
-        # a) Handle point prompts
-        if point_inputs is not None:
-            sam_point_coords = point_inputs["point_coords"]
-            sam_point_labels = point_inputs["point_labels"]
-            assert sam_point_coords.size(0) == B and sam_point_labels.size(0) == B
-        else:
-            # If no points are provide, pad with an empty point (with label -1)
-            sam_point_coords = torch.zeros(B, 1, 2, device=device)
-            sam_point_labels = -torch.ones(B, 1, dtype=torch.int32, device=device)
+        # a) Handle point and mask prompts (cache the constant empty tracking prompt in eval)
+        sparse_embeddings = None
+        dense_embeddings = None
+        empty_prompt_key = None
+        if (
+            point_inputs is None
+            and mask_inputs is None
+            and not self.training
+            and not torch.compiler.is_compiling()
+        ):
+            autocast_on = torch.is_autocast_enabled(device.type)
+            autocast_dtype = torch.get_autocast_dtype(device.type) if autocast_on else None
+            not_a_pt = self.sam_prompt_encoder.not_a_point_embed.weight
+            no_mask = self.sam_prompt_encoder.no_mask_embed.weight
+            empty_prompt_key = (
+                B,
+                device,
+                not_a_pt.dtype,
+                autocast_on,
+                autocast_dtype,
+                getattr(not_a_pt, "_version", -1),
+                getattr(no_mask, "_version", -1),
+            )
+            cached_prompt = getattr(self, "_empty_prompt_cache", None)
+            if cached_prompt is not None and cached_prompt[0] == empty_prompt_key:
+                sparse_embeddings, dense_embeddings = cached_prompt[1]
 
-        # b) Handle mask prompts
-        if mask_inputs is not None:
-            # If mask_inputs is provided, downsize it into low-res mask input if needed
-            # and feed it as a dense mask prompt into the SAM mask encoder
-            assert len(mask_inputs.shape) == 4 and mask_inputs.shape[:2] == (B, 1)
-            if mask_inputs.shape[-2:] != self.sam_prompt_encoder.mask_input_size:
-                sam_mask_prompt = F.interpolate(
-                    mask_inputs.float(),
-                    size=self.sam_prompt_encoder.mask_input_size,
-                    align_corners=False,
-                    mode="bilinear",
-                    antialias=True,  # use antialias for downsampling
-                )
+        if sparse_embeddings is None:
+            if point_inputs is not None:
+                sam_point_coords = point_inputs["point_coords"]
+                sam_point_labels = point_inputs["point_labels"]
+                assert sam_point_coords.size(0) == B and sam_point_labels.size(0) == B
             else:
-                sam_mask_prompt = mask_inputs
-        else:
-            # Otherwise, simply feed None (and SAM's prompt encoder will add
-            # a learned `no_mask_embed` to indicate no mask input in this case).
-            sam_mask_prompt = None
+                # If no points are provide, pad with an empty point (with label -1)
+                sam_point_coords = torch.zeros(B, 1, 2, device=device)
+                sam_point_labels = -torch.ones(B, 1, dtype=torch.int32, device=device)
 
-        sparse_embeddings, dense_embeddings = self.sam_prompt_encoder(
-            points=(sam_point_coords, sam_point_labels),
-            boxes=None,
-            masks=sam_mask_prompt,
-        )
+            # b) Handle mask prompts
+            if mask_inputs is not None:
+                # If mask_inputs is provided, downsize it into low-res mask input if needed
+                # and feed it as a dense mask prompt into the SAM mask encoder
+                assert len(mask_inputs.shape) == 4 and mask_inputs.shape[:2] == (B, 1)
+                if mask_inputs.shape[-2:] != self.sam_prompt_encoder.mask_input_size:
+                    sam_mask_prompt = F.interpolate(
+                        mask_inputs.float(),
+                        size=self.sam_prompt_encoder.mask_input_size,
+                        align_corners=False,
+                        mode="bilinear",
+                        antialias=True,  # use antialias for downsampling
+                    )
+                else:
+                    sam_mask_prompt = mask_inputs
+            else:
+                # Otherwise, simply feed None (and SAM's prompt encoder will add
+                # a learned `no_mask_embed` to indicate no mask input in this case).
+                sam_mask_prompt = None
+
+            sparse_embeddings, dense_embeddings = self.sam_prompt_encoder(
+                points=(sam_point_coords, sam_point_labels),
+                boxes=None,
+                masks=sam_mask_prompt,
+            )
+            if empty_prompt_key is not None:
+                sparse_embeddings = sparse_embeddings.clone()
+                dense_embeddings = dense_embeddings.clone()
+                self._empty_prompt_cache = (
+                    empty_prompt_key,
+                    (sparse_embeddings, dense_embeddings),
+                )
         (
             low_res_multimasks,
             ious,
@@ -437,23 +473,46 @@ class SAM2Base(torch.nn.Module):
         # convert masks from possibly bfloat16 (or float16) to float32
         # (older PyTorch versions before 2.1 don't support `interpolate` on bf16)
         low_res_multimasks = low_res_multimasks.float()
-        high_res_multimasks = F.interpolate(
-            low_res_multimasks,
-            size=(self.image_size, self.image_size),
-            mode="bilinear",
-            align_corners=False,
-        )
 
         sam_output_token = sam_output_tokens[:, 0]
         if multimask_output:
             # take the best mask prediction (with the highest IoU estimation)
             best_iou_inds = torch.argmax(ious, dim=-1)
-            batch_inds = torch.arange(B, device=device)
-            low_res_masks = low_res_multimasks[batch_inds, best_iou_inds].unsqueeze(1)
-            high_res_masks = high_res_multimasks[batch_inds, best_iou_inds].unsqueeze(1)
-            if sam_output_tokens.size(1) > 1:
-                sam_output_token = sam_output_tokens[batch_inds, best_iou_inds]
+            if B == 1:
+                low_res_masks = low_res_multimasks[0, best_iou_inds].unsqueeze(1)
+                if sam_output_tokens.size(1) > 1:
+                    sam_output_token = sam_output_tokens[0, best_iou_inds]
+            else:
+                batch_inds = torch.arange(B, device=device)
+                low_res_masks = low_res_multimasks[batch_inds, best_iou_inds].unsqueeze(1)
+                if sam_output_tokens.size(1) > 1:
+                    sam_output_token = sam_output_tokens[batch_inds, best_iou_inds]
+            if return_high_res_multimasks:
+                high_res_multimasks = F.interpolate(
+                    low_res_multimasks,
+                    size=(self.image_size, self.image_size),
+                    mode="bilinear",
+                    align_corners=False,
+                )
+                if B == 1:
+                    high_res_masks = high_res_multimasks[0, best_iou_inds].unsqueeze(1)
+                else:
+                    high_res_masks = high_res_multimasks[batch_inds, best_iou_inds].unsqueeze(1)
+            else:
+                high_res_multimasks = None
+                high_res_masks = F.interpolate(
+                    low_res_masks,
+                    size=(self.image_size, self.image_size),
+                    mode="bilinear",
+                    align_corners=False,
+                )
         else:
+            high_res_multimasks = F.interpolate(
+                low_res_multimasks,
+                size=(self.image_size, self.image_size),
+                mode="bilinear",
+                align_corners=False,
+            )
             low_res_masks, high_res_masks = low_res_multimasks, high_res_multimasks
 
         # Extract object pointer from the SAM output token (with occlusion handling)
@@ -916,6 +975,7 @@ class SAM2Base(torch.nn.Module):
                 mask_inputs=mask_inputs,
                 high_res_features=high_res_features,
                 multimask_output=multimask_output,
+                return_high_res_multimasks=False,
             )
 
         return current_out, sam_outputs, high_res_features, pix_feat
