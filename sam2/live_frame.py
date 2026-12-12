@@ -22,3 +22,16 @@ class CapturedFrame:
     decoded_sequence: int
     received_at_monotonic: float
     presentation_time_seconds: float | None
+
+
+@dataclass(frozen=True)
+class CapturedRgbFrame:
+    """Source RGB pixels and timing for one live frame (avoids BGR round-trips)."""
+
+    rgb: NDArray[np.uint8]
+    decoded_sequence: int
+    received_at_monotonic: float
+    presentation_time_seconds: float | None
+
+
+LiveFrame = CapturedFrame | CapturedRgbFrame

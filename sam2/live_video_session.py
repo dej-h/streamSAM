@@ -12,7 +12,7 @@ import numpy as np
 from numpy.typing import NDArray
 import torch
 
-from sam2.live_frame import CapturedFrame
+from sam2.live_frame import CapturedFrame, CapturedRgbFrame, LiveFrame
 from sam2.sam2_video_predictor import (
     CommittedVideoFrame,
     FrameOutput,
@@ -107,7 +107,7 @@ class LiveVideoSession(Generic[_MaskArray]):
     def __init__(
         self: LiveVideoSession[NDArray[np.bool_]],
         predictor: SAM2VideoPredictor,
-        first_frame: CapturedFrame,
+        first_frame: LiveFrame,
         *,
         mask_output: Literal["numpy"] = "numpy",
         offload_state_to_cpu: bool = True,
@@ -119,7 +119,7 @@ class LiveVideoSession(Generic[_MaskArray]):
     def __init__(
         self: LiveVideoSession[torch.Tensor],
         predictor: SAM2VideoPredictor,
-        first_frame: CapturedFrame,
+        first_frame: LiveFrame,
         *,
         mask_output: Literal["tensor"],
         offload_state_to_cpu: bool = True,
@@ -130,7 +130,7 @@ class LiveVideoSession(Generic[_MaskArray]):
     def __init__(
         self,
         predictor: SAM2VideoPredictor,
-        first_frame: CapturedFrame,
+        first_frame: LiveFrame,
         *,
         mask_output: Literal["numpy", "tensor"] = "numpy",
         offload_state_to_cpu: bool = True,
@@ -141,9 +141,14 @@ class LiveVideoSession(Generic[_MaskArray]):
             raise ValueError("mask_output must be 'numpy' or 'tensor'")
         self._predictor = predictor
         self._mask_output = mask_output
-        self._frame_source = LiveVideoFrameSource(
-            first_frame.bgr, image_size=predictor.image_size
-        )
+        if isinstance(first_frame, CapturedRgbFrame):
+            self._frame_source = LiveVideoFrameSource(
+                first_frame.rgb, image_size=predictor.image_size, color_order="rgb"
+            )
+        else:
+            self._frame_source = LiveVideoFrameSource(
+                first_frame.bgr, image_size=predictor.image_size
+            )
         # The predictor stores inference state in a heterogeneous dictionary.
         # The live session types describe the fields it reads and updates.
         # Model inference stays in the predictor.
@@ -163,7 +168,7 @@ class LiveVideoSession(Generic[_MaskArray]):
                 self._frame_source.close()
             raise
         self._state = cast(_LiveInferenceState, state)
-        self._current_frame: CapturedFrame | None = first_frame
+        self._current_frame: LiveFrame | None = first_frame
         self._prompted = False
         self._next_frame = 0
         self._pending: _PendingFrame | None = None
@@ -204,8 +209,9 @@ class LiveVideoSession(Generic[_MaskArray]):
         """
         frame = self._require_unprompted()
         coords, labels = _prompt_arrays(points, labels)
+        frame_hw = frame.rgb.shape[:2] if isinstance(frame, CapturedRgbFrame) else frame.bgr.shape[:2]
         if mask is not None and (
-            mask.dtype != np.bool_ or mask.shape != frame.bgr.shape[:2]
+            mask.dtype != np.bool_ or mask.shape != frame_hw
         ):
             raise ValueError("mask must be boolean and match the first frame dimensions")
         try:
@@ -238,18 +244,21 @@ class LiveVideoSession(Generic[_MaskArray]):
         self._prompted = True
         return self._commit_current()
 
-    def submit_frame(self, frame: CapturedFrame) -> None:
+    def submit_frame(self, frame: LiveFrame) -> None:
         """Supply the next frame to a caller that advances through predict()."""
         previous = self._require_open()
         if self._next_frame < self._state["num_frames"]:
             raise RuntimeError("commit the current live frame before submitting another")
         if frame.decoded_sequence <= previous.decoded_sequence:
             raise ValueError("decoded frame sequence must increase")
-        frame_idx = self._frame_source.append_bgr_frame(frame.bgr)
+        if isinstance(frame, CapturedRgbFrame):
+            frame_idx = self._frame_source.append_rgb_frame(frame.rgb)
+        else:
+            frame_idx = self._frame_source.append_bgr_frame(frame.bgr)
         self._state["num_frames"] = frame_idx + 1
         self._current_frame = frame
 
-    def predict(self, frame: CapturedFrame | None = None) -> LiveFramePrediction:
+    def predict(self, frame: LiveFrame | None = None) -> LiveFramePrediction:
         """Return one candidate, including native logits for a tracked frame.
 
         Call without a frame for the seeded first frame or a submitted frame.
@@ -298,7 +307,7 @@ class LiveVideoSession(Generic[_MaskArray]):
             source=source,
         )
 
-    def track(self, frame: CapturedFrame) -> LiveMaskResult[_MaskArray]:
+    def track(self, frame: LiveFrame) -> LiveMaskResult[_MaskArray]:
         """Track and commit the next received frame."""
         self.submit_frame(frame)
         return self._commit_current()
@@ -397,13 +406,13 @@ class LiveVideoSession(Generic[_MaskArray]):
             masks=cast(_MaskArray, output),
         )
 
-    def _require_open(self) -> CapturedFrame:
+    def _require_open(self) -> LiveFrame:
         frame = self._current_frame
         if frame is None:
             raise RuntimeError("live video session is closed")
         return frame
 
-    def _require_unprompted(self) -> CapturedFrame:
+    def _require_unprompted(self) -> LiveFrame:
         frame = self._require_open()
         if self._prompted:
             raise RuntimeError("live video session already has its initial prompt")
@@ -413,9 +422,20 @@ class LiveVideoSession(Generic[_MaskArray]):
 class LivePromptPreview:
     """Compute independent prompt revisions on one frozen frame."""
 
-    def __init__(self, predictor: SAM2VideoPredictor, frame: CapturedFrame) -> None:
+    def __init__(
+        self,
+        predictor: SAM2VideoPredictor,
+        frame: LiveFrame,
+        *,
+        offload_state_to_cpu: bool = True,
+        enable_gpu_frame_staging: bool = False,
+    ) -> None:
         self._session = LiveVideoSession(
-            predictor, frame, _preserve_first_frame_features=True
+            predictor,
+            frame,
+            offload_state_to_cpu=offload_state_to_cpu,
+            enable_gpu_frame_staging=enable_gpu_frame_staging,
+            _preserve_first_frame_features=True,
         )
 
     @torch.inference_mode()
@@ -433,7 +453,8 @@ class LivePromptPreview:
         predictor = session._predictor
         predictor.reset_state(session._state)
         if not len(coords):
-            return np.zeros(frame.bgr.shape[:2], dtype=np.bool_)
+            frame_hw = frame.rgb.shape[:2] if isinstance(frame, CapturedRgbFrame) else frame.bgr.shape[:2]
+            return np.zeros(frame_hw, dtype=np.bool_)
         _, _, logits = predictor.add_new_points_or_box(
             inference_state=session._state, frame_idx=0, obj_id=obj_id,
             points=coords, labels=labels, tracking_projection=True,

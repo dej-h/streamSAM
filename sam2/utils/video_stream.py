@@ -121,16 +121,23 @@ class RgbFrameSource(ABC):
         self._image_size = image_size
         self.mean = torch.tensor(img_mean, dtype=torch.float32)[:, None, None]
         self.std = torch.tensor(img_std, dtype=torch.float32)[:, None, None]
+        self._device_stats: dict[torch.device, tuple[torch.Tensor, torch.Tensor]] = {}
         self.preprocessing_identity = _preprocessing_identity(image_size, img_mean, img_std)
+
+    def _stats_on_device(self, device: torch.device) -> tuple[torch.Tensor, torch.Tensor]:
+        stats = self._device_stats.get(device)
+        if stats is None:
+            stats = (self.mean.to(device), self.std.to(device))
+            self._device_stats[device] = stats
+        return stats
 
     @abstractmethod
     def read_rgb(self, index: int) -> torch.Tensor:
         """Return a native HWC uint8 frame on the CPU."""
 
     def frame_on_device(self, index: int, device: torch.device) -> torch.Tensor:
-        return preprocess_rgb(
-            self.read_rgb(index), self._image_size, self.mean.to(device), self.std.to(device)
-        )
+        mean, std = self._stats_on_device(device)
+        return preprocess_rgb(self.read_rgb(index), self._image_size, mean, std)
 
     def __getitem__(self, index: int) -> torch.Tensor:
         return self.frame_on_device(index, torch.device("cpu"))
@@ -150,17 +157,67 @@ class LiveVideoFrameSource(RgbFrameSource):
         image_size: int,
         img_mean: RgbMean = IMAGENET_MEAN,
         img_std: RgbStd = IMAGENET_STD,
+        *,
+        color_order: Literal["bgr", "rgb"] = "bgr",
     ) -> None:
         if image_size <= 0:
             raise ValueError("image size must be positive")
-        height, width = _bgr_dimensions(first_bgr_frame)
+        height, width = _frame_dimensions(first_bgr_frame, color_order)
         super().__init__(image_size, img_mean, img_std)
         self._video_height = height
         self._video_width = width
         self._lock = Lock()
-        self._current_frame = _rgb_tensor(first_bgr_frame)
+        self._current_frame = (
+            _rgb_tensor_from_rgb(first_bgr_frame)
+            if color_order == "rgb"
+            else _rgb_tensor(first_bgr_frame)
+        )
         self._current_index = 0
         self._closed = False
+        self._cuda_device: torch.device | None = None
+        self._pinned_slots: tuple[tuple[torch.Tensor, NDArray[np.uint8], torch.cuda.Event], ...] = ()
+        self._pinned_recorded: list[bool] = []
+        self._next_pinned_slot = 0
+        self._device_rgb: torch.Tensor | None = None
+        self._device_frame: torch.Tensor | None = None
+
+    def _ensure_cuda_buffers(self, device: torch.device) -> None:
+        if self._cuda_device == device and self._device_frame is not None:
+            return
+        shape = (self._video_height, self._video_width, 3)
+        slots = []
+        with torch.cuda.device(device):
+            for _ in range(2):
+                host = torch.empty(shape, dtype=torch.uint8, device="cpu", pin_memory=True)
+                slots.append((host, host.numpy(), torch.cuda.Event(enable_timing=False)))
+            self._device_rgb = torch.empty(shape, dtype=torch.uint8, device=device)
+            self._device_frame = torch.empty(
+                (3, self._image_size, self._image_size), dtype=torch.float32, device=device
+            )
+        self._pinned_slots = tuple(slots)
+        self._pinned_recorded = [False, False]
+        self._next_pinned_slot = 0
+        self._cuda_device = device
+
+    def frame_on_device(self, index: int, device: torch.device) -> torch.Tensor:
+        if device.type != "cuda":
+            return super().frame_on_device(index, device)
+        source = self.read_rgb(index)
+        self._ensure_cuda_buffers(device)
+        assert self._device_rgb is not None and self._device_frame is not None
+        slot_idx = self._next_pinned_slot
+        self._next_pinned_slot = (slot_idx + 1) & 1
+        host_tensor, host_np, copy_done = self._pinned_slots[slot_idx]
+        if self._pinned_recorded[slot_idx] and not copy_done.query():
+            copy_done.synchronize()
+        np.copyto(host_np, source.numpy())
+        self._device_rgb.copy_(host_tensor, non_blocking=True)
+        copy_done.record(torch.cuda.current_stream(device))
+        self._pinned_recorded[slot_idx] = True
+        mean, std = self._stats_on_device(device)
+        return preprocess_rgb(
+            self._device_rgb, self._image_size, mean, std, out=self._device_frame
+        )
 
     @property
     def metadata(self) -> FrameSourceMetadata:
@@ -200,6 +257,20 @@ class LiveVideoFrameSource(RgbFrameSource):
             self._current_frame = rgb
             return self._current_index
 
+    def append_rgb_frame(self, rgb_frame: NDArray[np.uint8]) -> int:
+        height, width = _frame_dimensions(rgb_frame, "rgb")
+        if (height, width) != (self._video_height, self._video_width):
+            raise LiveResolutionChanged(
+                "live video dimensions changed; start a new tracking session"
+            )
+        rgb = _rgb_tensor_from_rgb(rgb_frame)
+        with self._lock:
+            if self._closed:
+                raise RuntimeError("live frame source is closed")
+            self._current_index += 1
+            self._current_frame = rgb
+            return self._current_index
+
     def stats(self) -> FrameSourceStats:
         with self._lock:
             return FrameSourceStats(
@@ -217,6 +288,12 @@ class LiveVideoFrameSource(RgbFrameSource):
         with self._lock:
             self._closed = True
             self._current_frame = torch.empty(0)
+            self._pinned_slots = ()
+            self._pinned_recorded = []
+            self._device_rgb = None
+            self._device_frame = None
+            self._cuda_device = None
+            self._device_stats.clear()
 
 
 class SequentialMp4FrameSource(RgbFrameSource):
@@ -807,14 +884,22 @@ def _preprocessing_identity(
     return f"{RGB_PREPROCESSING}-{image_size}:mean={img_mean}:std={img_std}"
 
 
-def _bgr_dimensions(bgr_frame: np.ndarray) -> tuple[int, int]:
-    if bgr_frame.ndim != 3 or bgr_frame.shape[2] != 3 or bgr_frame.dtype != np.uint8:
-        raise ValueError("a live frame must be a uint8 BGR image with three channels")
-    height, width = bgr_frame.shape[:2]
+def _frame_dimensions(frame: np.ndarray, color_order: Literal["bgr", "rgb"]) -> tuple[int, int]:
+    if frame.ndim != 3 or frame.shape[2] != 3 or frame.dtype != np.uint8:
+        raise ValueError(f"a live frame must be a uint8 {color_order.upper()} image with three channels")
+    height, width = frame.shape[:2]
     if height <= 0 or width <= 0:
         raise ValueError("a live frame must have positive dimensions")
     return height, width
 
 
+def _bgr_dimensions(bgr_frame: np.ndarray) -> tuple[int, int]:
+    return _frame_dimensions(bgr_frame, "bgr")
+
+
 def _rgb_tensor(bgr_frame: np.ndarray) -> torch.Tensor:
     return torch.from_numpy(cv2.cvtColor(bgr_frame, cv2.COLOR_BGR2RGB))
+
+
+def _rgb_tensor_from_rgb(rgb_frame: np.ndarray) -> torch.Tensor:
+    return torch.from_numpy(np.ascontiguousarray(rgb_frame))
