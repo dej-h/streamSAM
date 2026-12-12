@@ -12,7 +12,7 @@ from sam2.utils.gpu_image_feature_pipeline import (
     EncodedImageFeature,
     GpuImageFeaturePipeline,
 )
-from sam2.utils.video_stream import create_video_frame_source
+from sam2.utils.video_stream import RgbFrameSource, create_video_frame_source
 
 
 def main() -> None:
@@ -33,6 +33,7 @@ def main() -> None:
         buffer_capacity=4,
         compute_device=device,
     )
+    assert isinstance(source, RgbFrameSource)
     stager = GpuFrameStager(frame_source=source, device=device, slot_count=2)
 
     def produce(frame_idx: int) -> EncodedImageFeature:
@@ -66,7 +67,7 @@ def main() -> None:
         for frame_idx in range(min(len(source), 32)):
             feature = pipeline.acquire(frame_idx)
             pipeline.prefetch(frame_idx + 1)
-            expected = source[frame_idx].to(device)
+            expected = source.frame_on_device(frame_idx, device)
             torch.testing.assert_close(
                 feature.backbone_out["backbone_fpn"][0],
                 expected.unsqueeze(0).square(),

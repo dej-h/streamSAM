@@ -13,6 +13,8 @@ import torch
 from PIL import Image
 from tqdm import tqdm
 
+from sam2.utils.rgb_preprocessing import IMAGENET_MEAN, IMAGENET_STD, preprocess_rgb
+
 
 def get_sdpa_settings():
     if torch.cuda.is_available():
@@ -89,16 +91,11 @@ def mask_to_box(masks: torch.Tensor):
     return bbox_coords
 
 
-def _load_img_as_tensor(img_path, image_size):
-    img_pil = Image.open(img_path)
-    img_np = np.array(img_pil.convert("RGB").resize((image_size, image_size)))
-    if img_np.dtype == np.uint8:  # np.uint8 is expected for JPEG images
-        img_np = img_np / 255.0
-    else:
-        raise RuntimeError(f"Unknown image dtype: {img_np.dtype} on {img_path}")
-    img = torch.from_numpy(img_np).permute(2, 0, 1)
-    video_width, video_height = img_pil.size  # the original video size
-    return img, video_height, video_width
+def _load_img_as_tensor(img_path, image_size, img_mean, img_std):
+    with Image.open(img_path) as image:
+        video_width, video_height = image.size
+        rgb = torch.from_numpy(np.array(image.convert("RGB")))
+    return preprocess_rgb(rgb, image_size, img_mean, img_std), video_height, video_width
 
 
 class AsyncVideoFrameLoader:
@@ -153,15 +150,10 @@ class AsyncVideoFrameLoader:
             return img
 
         img, video_height, video_width = _load_img_as_tensor(
-            self.img_paths[index], self.image_size
+            self.img_paths[index], self.image_size, self.img_mean, self.img_std
         )
         self.video_height = video_height
         self.video_width = video_width
-        # normalize by mean and std
-        img -= self.img_mean
-        img /= self.img_std
-        if not self.offload_video_to_cpu:
-            img = img.to(self.compute_device, non_blocking=True)
         self.images[index] = img
         return img
 
@@ -174,8 +166,8 @@ def load_video_frames(
     image_size,
     offload_video_to_cpu,
     # ImageNet RGB mean/std (R, G, B), used by the SAM2 checkpoint preprocessing.
-    img_mean=(0.485, 0.456, 0.406),
-    img_std=(0.229, 0.224, 0.225),
+    img_mean=IMAGENET_MEAN,
+    img_std=IMAGENET_STD,
     async_loading_frames=False,
     compute_device=torch.device("cuda"),
 ):
@@ -216,8 +208,8 @@ def load_video_frames_from_jpg_images(
     image_size,
     offload_video_to_cpu,
     # ImageNet RGB mean/std (R, G, B), used by the SAM2 checkpoint preprocessing.
-    img_mean=(0.485, 0.456, 0.406),
-    img_std=(0.229, 0.224, 0.225),
+    img_mean=IMAGENET_MEAN,
+    img_std=IMAGENET_STD,
     async_loading_frames=False,
     compute_device=torch.device("cuda"),
 ):
@@ -252,8 +244,9 @@ def load_video_frames_from_jpg_images(
     if num_frames == 0:
         raise RuntimeError(f"no images found in {jpg_folder}")
     img_paths = [os.path.join(jpg_folder, frame_name) for frame_name in frame_names]
-    img_mean = torch.tensor(img_mean, dtype=torch.float32)[:, None, None]
-    img_std = torch.tensor(img_std, dtype=torch.float32)[:, None, None]
+    device = "cpu" if offload_video_to_cpu else compute_device
+    img_mean = torch.tensor(img_mean, dtype=torch.float32, device=device)[:, None, None]
+    img_std = torch.tensor(img_std, dtype=torch.float32, device=device)[:, None, None]
 
     if async_loading_frames:
         lazy_images = AsyncVideoFrameLoader(
@@ -266,16 +259,9 @@ def load_video_frames_from_jpg_images(
         )
         return lazy_images, lazy_images.video_height, lazy_images.video_width
 
-    images = torch.zeros(num_frames, 3, image_size, image_size, dtype=torch.float32)
+    images = torch.empty(num_frames, 3, image_size, image_size, dtype=torch.float32, device=device)
     for n, img_path in enumerate(tqdm(img_paths, desc="frame loading (JPEG)")):
-        images[n], video_height, video_width = _load_img_as_tensor(img_path, image_size)
-    if not offload_video_to_cpu:
-        images = images.to(compute_device)
-        img_mean = img_mean.to(compute_device)
-        img_std = img_std.to(compute_device)
-    # normalize by mean and std
-    images -= img_mean
-    images /= img_std
+        images[n], video_height, video_width = _load_img_as_tensor(img_path, image_size, img_mean, img_std)
     return images, video_height, video_width
 
 
@@ -284,31 +270,24 @@ def load_video_frames_from_video_file(
     image_size,
     offload_video_to_cpu,
     # ImageNet RGB mean/std (R, G, B), used by the SAM2 checkpoint preprocessing.
-    img_mean=(0.485, 0.456, 0.406),
-    img_std=(0.229, 0.224, 0.225),
+    img_mean=IMAGENET_MEAN,
+    img_std=IMAGENET_STD,
     compute_device=torch.device("cuda"),
 ):
     """Load the video frames from a video file."""
     import decord
 
-    img_mean = torch.tensor(img_mean, dtype=torch.float32)[:, None, None]
-    img_std = torch.tensor(img_std, dtype=torch.float32)[:, None, None]
+    device = "cpu" if offload_video_to_cpu else compute_device
+    img_mean = torch.tensor(img_mean, dtype=torch.float32, device=device)[:, None, None]
+    img_std = torch.tensor(img_std, dtype=torch.float32, device=device)[:, None, None]
     # Get the original video height and width
     decord.bridge.set_bridge("torch")
     video_height, video_width, _ = decord.VideoReader(video_path).next().shape
     # Iterate over all frames in the video
     images = []
-    for frame in decord.VideoReader(video_path, width=image_size, height=image_size):
-        images.append(frame.permute(2, 0, 1))
-
-    images = torch.stack(images, dim=0).float() / 255.0
-    if not offload_video_to_cpu:
-        images = images.to(compute_device)
-        img_mean = img_mean.to(compute_device)
-        img_std = img_std.to(compute_device)
-    # normalize by mean and std
-    images -= img_mean
-    images /= img_std
+    for frame in decord.VideoReader(video_path):
+        images.append(preprocess_rgb(frame, image_size, img_mean, img_std))
+    images = torch.stack(images, dim=0)
     return images, video_height, video_width
 
 

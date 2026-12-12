@@ -14,13 +14,14 @@ sequenceDiagram
     participant F as CUDA feature stream
     participant I as CUDA inference stream
 
-    D->>Q: Decode and normalize frame n+1
+    D->>Q: Decode native RGB for frame n+1
     Q->>S: Copy into reusable pinned slot
-    S->>T: H2D into reusable GPU slot
-    T-->>F: copy_ready[n+1]
+    S->>T: Transfer native uint8 RGB
+    T->>T: Resize and normalize into reusable GPU slot
+    T-->>F: frame_ready[n+1]
 
     par Optional next-frame feature production
-        E->>F: Wait for copy_ready[n+1]
+        E->>F: Wait for frame_ready[n+1]
         F->>F: Image encoder for frame n+1
         F-->>I: feature_ready[n+1]
     and Ordered inference for frame n
@@ -28,7 +29,7 @@ sequenceDiagram
         I->>I: Prompt encoder and mask decoder
         I->>I: Spatial perceiver and memory encoder
     and Decode frame n+2
-        D->>Q: Decode and normalize frame n+2
+        D->>Q: Decode native RGB for frame n+2
     end
 
     I->>I: Wait for feature_ready[n+1]
@@ -38,9 +39,15 @@ sequenceDiagram
 
 ## Ownership and bounds
 
+Live frames, video files and image sequences use the same RGB preprocessing.
+Each pinned slot holds three bytes per source pixel. The transfer stream casts
+the frame to float32, resizes it to the model square with antialiased bilinear
+interpolation, divides by 255 and applies ImageNet normalization. Transfer
+timings end after the byte copy. The frame becomes readable after normalization.
+
 - The decoder owns pageable tensors until the staging thread copies them.
 - The staging thread is the only writer to the two pinned and two GPU slots.
-- `copy_ready` protects GPU-slot reads and `consumed` protects slot reuse.
+- `frame_ready` protects GPU-slot reads and `consumed` protects slot reuse.
 - A frame lease remains active until every consuming CUDA stream has recorded it.
 - The feature worker owns at most one pending encoded frame.
 - Compiled image-encoder outputs are cloned before publication because CUDA Graph

@@ -18,7 +18,7 @@ from torch import nn
 
 from sam2.sam2_video_predictor import SAM2VideoPredictor
 from sam2.utils.gpu_frame_stager import GpuFrameStager
-from sam2.utils.misc import _load_img_as_tensor
+from sam2.utils.misc import load_video_frames_from_jpg_images
 from sam2.utils.video_stream import (
     EagerFrameSource, FrameSourceMetadata, SequentialImageDirectoryFrameSource, SequentialImageFrameSource,
 )
@@ -82,11 +82,9 @@ class ImageSourceTests(unittest.TestCase):
         directory = SequentialImageDirectoryFrameSource(str(self.root), 8, 2,
                                                         (0.485, 0.456, 0.406), (0.229, 0.224, 0.225))
         self.addCleanup(directory.close)
+        eager, _, _ = load_video_frames_from_jpg_images(str(self.root), 8, offload_video_to_cpu=True)
         for i in (0, 1, 2, 0, 2, 1):
-            expected, _, _ = _load_img_as_tensor(str(self.paths[i]), 8)
-            expected = expected.float()
-            expected.sub_(torch.tensor((0.485, 0.456, 0.406))[:, None, None])
-            expected.div_(torch.tensor((0.229, 0.224, 0.225))[:, None, None])
+            expected = eager[i]
             torch.testing.assert_close(source[i], expected, rtol=0, atol=0)
             torch.testing.assert_close(directory[i], expected, rtol=0, atol=0)
         self.assertLessEqual(source.stats().maximum_depth, 2)
@@ -268,13 +266,13 @@ class ImageSourceTests(unittest.TestCase):
                 lambda: stager._worker_error is not None or any(slot.state == "failed" for slot in stager._slots),
                 timeout=5))
         with stager.acquire(0) as actual:
-            expected = source[0].to("cuda")
+            expected = source.frame_on_device(0, torch.device("cuda"))
             torch.testing.assert_close(actual, expected, rtol=0, atol=0)
             stager.prefetch_adjacent(0)
         with self.assertRaisesRegex(RuntimeError, "frame 1"):
             stager.acquire(1)
         with stager.acquire(2) as actual:
-            torch.testing.assert_close(actual, source[2].to("cuda"), rtol=0, atol=0)
+            torch.testing.assert_close(actual, source.frame_on_device(2, torch.device("cuda")), rtol=0, atol=0)
 
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA required for prefetch budget verification")
     def test_gpu_pending_requests_are_bounded_and_dropped_request_can_be_acquired(self) -> None:
@@ -286,7 +284,7 @@ class ImageSourceTests(unittest.TestCase):
                 stager.prefetch(index)
             self.assertEqual(stager.stats().maximum_pending_depth, 2)
         with stager.acquire(99) as actual:
-            torch.testing.assert_close(actual, source[99].to("cuda"), rtol=0, atol=0)
+            torch.testing.assert_close(actual, source.frame_on_device(99, torch.device("cuda")), rtol=0, atol=0)
 
 
 if __name__ == "__main__":

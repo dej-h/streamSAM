@@ -32,6 +32,7 @@ from sam2.utils.video_stream import (
     FrameLoadingMode,
     FrameSource,
     LiveVideoFrameSource,
+    RgbFrameSource,
     SequentialMp4FrameSource,
     create_video_frame_source,
     validate_frame_source,
@@ -1523,6 +1524,10 @@ class SAM2VideoPredictor(SAM2Base):
                 frame_lease = frame_stager.acquire(frame_idx)
                 frame_stager.prefetch_adjacent(frame_idx)
                 image = frame_lease.tensor.float().unsqueeze(0)
+            elif isinstance(inference_state["images"], RgbFrameSource):
+                image = inference_state["images"].frame_on_device(
+                    frame_idx, inference_state["device"]
+                ).unsqueeze(0)
             else:
                 image = (
                     inference_state["images"][frame_idx]
