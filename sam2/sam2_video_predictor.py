@@ -107,6 +107,18 @@ class _PendingVideoFrameCommit:
     alternates: dict[object, "_PendingVideoFrameCommit"] = field(default_factory=dict)
 
 
+def _memory_before(output_dict, frame_idx: int, reverse: bool):
+    """Return the stored outputs of frames that precede ``frame_idx`` in tracking order."""
+    return {
+        storage_key: {
+            t: out
+            for t, out in outputs.items()
+            if (t > frame_idx if reverse else t < frame_idx)
+        }
+        for storage_key, outputs in output_dict.items()
+    }
+
+
 class SAM2VideoPredictor(SAM2Base):
     """The predictor class to handle user interactions and manage inference states."""
 
@@ -1171,8 +1183,11 @@ class SAM2VideoPredictor(SAM2Base):
     ) -> VideoFramePrediction:
         """Re-decode the pending frame with sparse points without mutating video state.
 
-        Uses the current frame's cached visual features and strictly causal past
-        memories in ``output_dict`` (frames earlier than ``prediction.frame_idx``).
+        Uses the current frame's cached visual features and only the memories of
+        frames before ``prediction.frame_idx`` in tracking order (later frames
+        when tracking in reverse). Conditioning frames after it are excluded
+        even though ordinary tracking attends to them, so a state without a
+        conditioning frame before the pending frame is rejected.
         Does not touch ``cond_frame_outputs``, ``point_inputs_per_obj``,
         ``consolidated_frame_inds``, or ``forward_history_retention``. The returned
         candidate can be passed to :meth:`commit_video_frame`, or discarded by
@@ -1233,10 +1248,19 @@ class SAM2VideoPredictor(SAM2Base):
                 )
 
         batch_size = len(pending.object_ids)
+        memory = _memory_before(
+            inference_state["output_dict"]
+            if batch_size == 1
+            else inference_state["output_dict_per_obj"][obj_idx],
+            pending.frame_idx,
+            pending.reverse,
+        )
+        if not memory["cond_frame_outputs"]:
+            raise ValueError("re-prompting needs a conditioning frame before the pending frame")
         if batch_size == 1:
             new_out, pred_masks_gpu = self._run_single_frame_inference(
                 inference_state=inference_state,
-                output_dict=inference_state["output_dict"],
+                output_dict=memory,
                 frame_idx=pending.frame_idx,
                 batch_size=1,
                 is_init_cond_frame=False,
@@ -1254,7 +1278,7 @@ class SAM2VideoPredictor(SAM2Base):
         else:
             obj_out, obj_pred_masks_gpu = self._run_single_frame_inference(
                 inference_state=inference_state,
-                output_dict=inference_state["output_dict_per_obj"][obj_idx],
+                output_dict=memory,
                 frame_idx=pending.frame_idx,
                 batch_size=1,
                 is_init_cond_frame=False,
