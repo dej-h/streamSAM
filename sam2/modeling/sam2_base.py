@@ -4,8 +4,14 @@
 # This source code is licensed under the license found in the
 # LICENSE file in the root directory of this source tree.
 
+import weakref
+
 import torch
+import weakref
+
 import torch.distributed
+import weakref
+
 import torch.nn.functional as F
 
 from sam2.modeling.sam.mask_decoder import MaskDecoder
@@ -190,6 +196,8 @@ class SAM2Base(torch.nn.Module):
 
         # Perceiver
         self.spatial_perceiver = spatial_perceiver
+
+        self._mem_pos_embed_cache = None
 
         # Model compilation
         self.compile_video_pipeline_enabled = compile_video_pipeline
@@ -626,31 +634,39 @@ class SAM2Base(torch.nn.Module):
                     out = unselected_cond_outputs.get(prev_frame_idx, None)
                 t_pos_and_prevs.append((t_pos, out))
 
+            spatial_t_pos = []
+            shared_pos_base = None
+            shared_pos_shape = None
+            shared_pos_dtype = None
+            can_cache_pos = not self.training and not self.add_tpos_enc_to_obj_ptrs
             for t_pos, prev in t_pos_and_prevs:
                 if prev is None:
                     continue  # skip padding frames
                 # "maskmem_features" might have been offloaded to CPU in demo use cases,
                 # so we load it back to GPU (it's a no-op if it's already on GPU).
-                feats = prev["maskmem_features"].to(device, non_blocking=True)
+                feats = prev["maskmem_features"]
+                if feats.device != device:
+                    feats = feats.to(device, non_blocking=True)
                 if feats.ndim == 3:  # (B, HW, C) because of spatial perceiver
                     to_cat_memory.append(feats.permute(1, 0, 2))
                 else:  # (B, C, H, W)
                     to_cat_memory.append(feats.flatten(2).permute(2, 0, 1))
-                # Spatial positional encoding (it might have been offloaded to CPU in eval)
-                maskmem_enc = prev["maskmem_pos_enc"][-1].to(device)
-                if maskmem_enc.ndim == 3:  # (B, HW, C) because of spatial perceiver
-                    maskmem_enc = maskmem_enc.permute(1, 0, 2)
-                else:  # (B, C, H, W)
-                    maskmem_enc = maskmem_enc.flatten(2).permute(2, 0, 1)
-                # Temporal positional encoding
-                maskmem_enc = (
-                    maskmem_enc + self.maskmem_tpos_enc[self.num_maskmem - t_pos - 1]
-                )
-                to_cat_memory_pos_embed.append(maskmem_enc)
+                spatial_t_pos.append((t_pos, prev["maskmem_pos_enc"][-1]))
+                if can_cache_pos:
+                    raw_enc = prev["maskmem_pos_enc"][-1]
+                    base = raw_enc._base if raw_enc._base is not None else raw_enc
+                    if shared_pos_base is None:
+                        shared_pos_base = base
+                        shared_pos_shape = raw_enc.shape
+                        shared_pos_dtype = raw_enc.dtype
+                    elif base is not shared_pos_base or raw_enc.shape != shared_pos_shape:
+                        can_cache_pos = False
 
             num_spatial_mem = len(to_cat_memory)
 
             # Construct the list of past object pointers
+            obj_ptrs = None
+            pos_list = None
             if self.use_obj_ptrs_in_encoder:
                 max_obj_ptrs_in_encoder = min(num_frames, self.max_obj_ptrs_in_encoder)
                 # First add those object pointers from selected conditioning frames
@@ -690,11 +706,56 @@ class SAM2Base(torch.nn.Module):
                     pos_list, ptrs_list = zip(*pos_and_ptrs)
                     # stack object pointers along dim=0 into [ptr_seq_len, B, C] shape
                     obj_ptrs = torch.stack(
-                        [ptr.to(device, non_blocking=True) for ptr in ptrs_list],
+                        [
+                            ptr if ptr.device == device else ptr.to(device, non_blocking=True)
+                            for ptr in ptrs_list
+                        ],
                         dim=0,
                     )
-                    # a temporal positional embedding based on how far each object pointer is from
-                    # the current frame (sine embedding normalized by the max pointer num).
+                    if self.mem_dim < C:
+                        # split a pointer into (C // self.mem_dim) tokens for self.mem_dim < C
+                        obj_ptrs = obj_ptrs.reshape(
+                            -1, B, C // self.mem_dim, self.mem_dim
+                        )
+                        obj_ptrs = obj_ptrs.permute(0, 2, 1, 3).flatten(0, 1)
+                    to_cat_memory.append(obj_ptrs)
+                    num_obj_ptr_tokens = obj_ptrs.shape[0]
+                else:
+                    num_obj_ptr_tokens = 0
+
+            # Build or reuse memory_pos_embed (constant across steady-state frames when
+            # spatial pos enc is shared and object pointers have no temporal PE).
+            memory_pos_embed = None
+            cache_key = None
+            if can_cache_pos and shared_pos_base is not None:
+                tpos_ver = getattr(self.maskmem_tpos_enc, "_version", -1)
+                ptr_dtype = obj_ptrs.dtype if obj_ptrs is not None else None
+                cache_key = (
+                    tuple(t_pos for t_pos, _ in spatial_t_pos),
+                    shared_pos_shape,
+                    shared_pos_dtype,
+                    B,
+                    device,
+                    num_obj_ptr_tokens,
+                    ptr_dtype,
+                    tpos_ver,
+                )
+                cached = getattr(self, "_mem_pos_embed_cache", None)
+                if cached is not None and cached[0] == cache_key and cached[1]() is shared_pos_base:
+                    memory_pos_embed = cached[2]
+
+            if memory_pos_embed is None:
+                for t_pos, raw_enc in spatial_t_pos:
+                    maskmem_enc = raw_enc if raw_enc.device == device else raw_enc.to(device)
+                    if maskmem_enc.ndim == 3:  # (B, HW, C) because of spatial perceiver
+                        maskmem_enc = maskmem_enc.permute(1, 0, 2)
+                    else:  # (B, C, H, W)
+                        maskmem_enc = maskmem_enc.flatten(2).permute(2, 0, 1)
+                    maskmem_enc = (
+                        maskmem_enc + self.maskmem_tpos_enc[self.num_maskmem - t_pos - 1]
+                    )
+                    to_cat_memory_pos_embed.append(maskmem_enc)
+                if obj_ptrs is not None:
                     if self.add_tpos_enc_to_obj_ptrs:
                         t_diff_max = max_obj_ptrs_in_encoder - 1
                         tpos_dim = C if self.proj_tpos_enc_in_obj_ptrs else self.mem_dim
@@ -702,20 +763,18 @@ class SAM2Base(torch.nn.Module):
                         obj_pos = get_1d_sine_pe(obj_pos / t_diff_max, dim=tpos_dim)
                         obj_pos = self.obj_ptr_tpos_proj(obj_pos)
                         obj_pos = obj_pos.unsqueeze(1).expand(-1, B, self.mem_dim)
+                        if self.mem_dim < C:
+                            obj_pos = obj_pos.repeat_interleave(C // self.mem_dim, dim=0)
                     else:
-                        obj_pos = obj_ptrs.new_zeros(len(pos_list), B, self.mem_dim)
-                    if self.mem_dim < C:
-                        # split a pointer into (C // self.mem_dim) tokens for self.mem_dim < C
-                        obj_ptrs = obj_ptrs.reshape(
-                            -1, B, C // self.mem_dim, self.mem_dim
-                        )
-                        obj_ptrs = obj_ptrs.permute(0, 2, 1, 3).flatten(0, 1)
-                        obj_pos = obj_pos.repeat_interleave(C // self.mem_dim, dim=0)
-                    to_cat_memory.append(obj_ptrs)
+                        obj_pos = obj_ptrs.new_zeros(num_obj_ptr_tokens, B, self.mem_dim)
                     to_cat_memory_pos_embed.append(obj_pos)
-                    num_obj_ptr_tokens = obj_ptrs.shape[0]
-                else:
-                    num_obj_ptr_tokens = 0
+                memory_pos_embed = torch.cat(to_cat_memory_pos_embed, dim=0)
+                if cache_key is not None and shared_pos_base is not None:
+                    self._mem_pos_embed_cache = (
+                        cache_key,
+                        weakref.ref(shared_pos_base),
+                        memory_pos_embed,
+                    )
         else:
             # for initial conditioning frames, encode them without using any previous memory
             if self.directly_add_no_mem_embed:
@@ -728,10 +787,10 @@ class SAM2Base(torch.nn.Module):
             to_cat_memory = [self.no_mem_embed.expand(1, B, self.mem_dim)]
             to_cat_memory_pos_embed = [self.no_mem_pos_enc.expand(1, B, self.mem_dim)]
             num_spatial_mem = len(to_cat_memory)
+            memory_pos_embed = torch.cat(to_cat_memory_pos_embed, dim=0)
 
         # Step 2: Concatenate the memories and forward through the transformer encoder
         memory = torch.cat(to_cat_memory, dim=0)
-        memory_pos_embed = torch.cat(to_cat_memory_pos_embed, dim=0)
 
         pix_feat_with_mem = self.memory_attention(
             curr=current_vision_feats,
