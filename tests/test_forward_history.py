@@ -160,6 +160,21 @@ class ForwardHistoryTests(unittest.TestCase):
         self.assertEqual(set(state["output_dict_per_obj"][0]["non_cond_frame_outputs"]), {1})
         self.assertEqual(set(state["frames_already_tracked"]), {0, 1})
 
+    def test_skipped_write_removes_earlier_memory_of_that_frame_only(self) -> None:
+        model = CommitHarness()
+        state, prediction = pending_frame()
+        state["output_dict"]["cond_frame_outputs"][0] = cond = output(0)
+        later = output(3)
+        for outputs in (state["output_dict"], state["output_dict_per_obj"][0]):
+            # Frames 1 and 3 hold memory from an earlier pass; frame 1 is re-tracked.
+            outputs["non_cond_frame_outputs"].update({1: output(1), 3: later})
+        model.commit_video_frame(state, prediction, write_memory=False)
+        self.assertEqual(model.encoded, [])
+        for outputs in (state["output_dict"], state["output_dict_per_obj"][0]):
+            self.assertEqual(set(outputs["non_cond_frame_outputs"]), {3})
+            self.assertIs(outputs["non_cond_frame_outputs"][3], later)
+        self.assertIs(state["output_dict"]["cond_frame_outputs"][0], cond)
+
     def test_default_retains_unbounded_interactive_history(self) -> None:
         model = SelectorHarness(7, 1, True, 16)
         state = indexed_state(model._forward_policy(1))
