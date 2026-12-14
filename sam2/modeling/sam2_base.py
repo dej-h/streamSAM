@@ -630,6 +630,7 @@ class SAM2Base(torch.nn.Module):
         output_dict,
         num_frames,
         track_in_reverse=False,  # tracking in reverse time order (for demo usage)
+        select_available_non_cond_memories=False,
     ):
         """Fuse the current frame's visual feature map with previous memory."""
         B = current_vision_feats[-1].size(1)  # batch size on this frame
@@ -662,36 +663,59 @@ class SAM2Base(torch.nn.Module):
             # We also allow taking the memory frame non-consecutively (with stride>1), in which case
             # we take (self.num_maskmem - 2) frames among every stride-th frames plus the last frame.
             stride = 1 if self.training else self.memory_temporal_stride_for_eval
-            for t_pos in range(1, self.num_maskmem):
-                t_rel = self.num_maskmem - t_pos  # how many frames before current frame
-                if t_rel == 1:
-                    # for t_rel == 1, we take the last frame (regardless of r)
-                    if not track_in_reverse:
-                        # the frame immediately before this frame (i.e. frame_idx - 1)
-                        prev_frame_idx = frame_idx - t_rel
-                    else:
-                        # the frame immediately after this frame (i.e. frame_idx + 1)
-                        prev_frame_idx = frame_idx + t_rel
+            if select_available_non_cond_memories:
+                # Select the most recent available non-conditioning (or unselected conditioning)
+                # memories before `frame_idx`. When no frames are skipped and stride == 1, this
+                # yields the exact same `(t_pos, out)` sequence as fixed index probing while
+                # keeping pre-gap clean memories reachable across `write_memory=False` skips.
+                candidate_outputs = {**unselected_cond_outputs, **output_dict["non_cond_frame_outputs"]}
+                past_indices = [
+                    t
+                    for t in candidate_outputs
+                    if (t > frame_idx if track_in_reverse else t < frame_idx)
+                    and (t >= 0 and (num_frames is None or t < num_frames))
+                ]
+                past_indices.sort(key=lambda t: abs(frame_idx - t))
+                max_non_cond = max(0, self.num_maskmem - 1)
+                if stride > 1 and len(past_indices) > 1:
+                    chosen_indices = [past_indices[0]] + past_indices[1::stride]
+                    chosen_indices = chosen_indices[:max_non_cond]
                 else:
-                    # for t_rel >= 2, we take the memory frame from every r-th frames
-                    if not track_in_reverse:
-                        # first find the nearest frame among every r-th frames before this frame
-                        # for r=1, this would be (frame_idx - 2)
-                        prev_frame_idx = ((frame_idx - 2) // stride) * stride
-                        # then seek further among every r-th frames
-                        prev_frame_idx = prev_frame_idx - (t_rel - 2) * stride
+                    chosen_indices = past_indices[:max_non_cond]
+                for rank, prev_frame_idx in reversed(list(enumerate(chosen_indices, start=1))):
+                    t_pos = self.num_maskmem - rank
+                    t_pos_and_prevs.append((t_pos, candidate_outputs[prev_frame_idx]))
+            else:
+                for t_pos in range(1, self.num_maskmem):
+                    t_rel = self.num_maskmem - t_pos  # how many frames before current frame
+                    if t_rel == 1:
+                        # for t_rel == 1, we take the last frame (regardless of r)
+                        if not track_in_reverse:
+                            # the frame immediately before this frame (i.e. frame_idx - 1)
+                            prev_frame_idx = frame_idx - t_rel
+                        else:
+                            # the frame immediately after this frame (i.e. frame_idx + 1)
+                            prev_frame_idx = frame_idx + t_rel
                     else:
-                        # first find the nearest frame among every r-th frames after this frame
-                        # for r=1, this would be (frame_idx + 2)
-                        prev_frame_idx = -(-(frame_idx + 2) // stride) * stride
-                        # then seek further among every r-th frames
-                        prev_frame_idx = prev_frame_idx + (t_rel - 2) * stride
-                out = output_dict["non_cond_frame_outputs"].get(prev_frame_idx, None)
-                if out is None:
-                    # If an unselected conditioning frame is among the last (self.num_maskmem - 1)
-                    # frames, we still attend to it as if it's a non-conditioning frame.
-                    out = unselected_cond_outputs.get(prev_frame_idx, None)
-                t_pos_and_prevs.append((t_pos, out))
+                        # for t_rel >= 2, we take the memory frame from every r-th frames
+                        if not track_in_reverse:
+                            # first find the nearest frame among every r-th frames before this frame
+                            # for r=1, this would be (frame_idx - 2)
+                            prev_frame_idx = ((frame_idx - 2) // stride) * stride
+                            # then seek further among every r-th frames
+                            prev_frame_idx = prev_frame_idx - (t_rel - 2) * stride
+                        else:
+                            # first find the nearest frame among every r-th frames after this frame
+                            # for r=1, this would be (frame_idx + 2)
+                            prev_frame_idx = -(-(frame_idx + 2) // stride) * stride
+                            # then seek further among every r-th frames
+                            prev_frame_idx = prev_frame_idx + (t_rel - 2) * stride
+                    out = output_dict["non_cond_frame_outputs"].get(prev_frame_idx, None)
+                    if out is None:
+                        # If an unselected conditioning frame is among the last (self.num_maskmem - 1)
+                        # frames, we still attend to it as if it's a non-conditioning frame.
+                        out = unselected_cond_outputs.get(prev_frame_idx, None)
+                    t_pos_and_prevs.append((t_pos, out))
 
             spatial_t_pos = []
             shared_pos_base = None
@@ -751,15 +775,27 @@ class SAM2Base(torch.nn.Module):
                     for t, out in ptr_cond_outputs.items()
                 ]
                 # Add up to (max_obj_ptrs_in_encoder - 1) non-conditioning frames before current frame
-                for t_diff in range(1, max_obj_ptrs_in_encoder):
-                    t = frame_idx + t_diff if track_in_reverse else frame_idx - t_diff
-                    if t < 0 or (num_frames is not None and t >= num_frames):
-                        break
-                    out = output_dict["non_cond_frame_outputs"].get(
-                        t, unselected_cond_outputs.get(t, None)
-                    )
-                    if out is not None:
-                        pos_and_ptrs.append((t_diff, out["obj_ptr"]))
+                if select_available_non_cond_memories:
+                    ptr_candidates = {**unselected_cond_outputs, **output_dict["non_cond_frame_outputs"]}
+                    ptr_indices = [
+                        t
+                        for t in ptr_candidates
+                        if (t > frame_idx if track_in_reverse else t < frame_idx)
+                        and (t >= 0 and (num_frames is None or t < num_frames))
+                    ]
+                    ptr_indices.sort(key=lambda t: abs(frame_idx - t))
+                    for t in ptr_indices[: max(0, max_obj_ptrs_in_encoder - 1)]:
+                        pos_and_ptrs.append((abs(frame_idx - t), ptr_candidates[t]["obj_ptr"]))
+                else:
+                    for t_diff in range(1, max_obj_ptrs_in_encoder):
+                        t = frame_idx + t_diff if track_in_reverse else frame_idx - t_diff
+                        if t < 0 or (num_frames is not None and t >= num_frames):
+                            break
+                        out = output_dict["non_cond_frame_outputs"].get(
+                            t, unselected_cond_outputs.get(t, None)
+                        )
+                        if out is not None:
+                            pos_and_ptrs.append((t_diff, out["obj_ptr"]))
                 # If we have at least one object pointer, add them to the across attention
                 if len(pos_and_ptrs) > 0:
                     pos_list, ptrs_list = zip(*pos_and_ptrs)
@@ -931,6 +967,7 @@ class SAM2Base(torch.nn.Module):
         num_frames,
         track_in_reverse,
         prev_sam_mask_logits,
+        select_available_non_cond_memories=False,
     ):
         current_out = {"point_inputs": point_inputs, "mask_inputs": mask_inputs}
         # High-resolution feature maps for the SAM head, reshape (HW)BC => BCHW
@@ -960,6 +997,7 @@ class SAM2Base(torch.nn.Module):
                 output_dict=output_dict,
                 num_frames=num_frames,
                 track_in_reverse=track_in_reverse,
+                select_available_non_cond_memories=select_available_non_cond_memories,
             )
             # apply SAM-style segmentation head
             # here we might feed previously predicted low-res SAM mask logits into the SAM mask decoder,
@@ -1025,6 +1063,7 @@ class SAM2Base(torch.nn.Module):
         run_mem_encoder=True,
         # The previously predicted SAM mask logits (which can be fed together with new clicks in demo).
         prev_sam_mask_logits=None,
+        select_available_non_cond_memories=False,
     ):
         current_out, sam_outputs, _, _ = self._track_step(
             frame_idx,
@@ -1038,6 +1077,7 @@ class SAM2Base(torch.nn.Module):
             num_frames,
             track_in_reverse,
             prev_sam_mask_logits,
+            select_available_non_cond_memories=select_available_non_cond_memories,
         )
 
         (
