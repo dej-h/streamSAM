@@ -14,6 +14,19 @@ def discard_before(values: MutableMapping[int, T], cutoff: int, *, pin_zero: boo
     return len(expired)
 
 
+def discard_oldest_excess(values: MutableMapping[int, T], max_entries: int, *, pin_zero: bool = False) -> int:
+    """Drop oldest entries beyond max_entries while preserving recent accepted frames."""
+    if max_entries < 0:
+        raise ValueError("max_entries must be nonnegative")
+    removable = sorted(index for index in values if not (pin_zero and index == 0))
+    excess = len(removable) - max_entries
+    if excess <= 0:
+        return 0
+    for index in removable[:excess]:
+        del values[index]
+    return excess
+
+
 @dataclass(frozen=True)
 class ForwardHistoryPolicy:
     num_maskmem: int

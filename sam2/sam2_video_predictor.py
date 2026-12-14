@@ -15,7 +15,7 @@ import torch
 from sam2.modeling.sam2_base import NO_OBJ_SCORE, SAM2Base
 from sam2.utils.geometry_delta import add_geometry_delta
 from sam2.utils.forward_history import (
-    ForwardHistoryPolicy, ForwardHistoryRetention, ForwardHistoryStats, discard_before,
+    ForwardHistoryPolicy, ForwardHistoryRetention, ForwardHistoryStats, discard_before, discard_oldest_excess,
 )
 from sam2.utils.gpu_frame_stager import (
     DEFAULT_GPU_STAGING_SLOT_COUNT,
@@ -361,9 +361,17 @@ class SAM2VideoPredictor(SAM2Base):
         if retention is None:
             return
         cutoff = retention.policy.cutoff_after(frame_idx)
-        retention.evicted_frames += discard_before(inference_state["output_dict"]["non_cond_frame_outputs"], cutoff)
-        for output in inference_state["output_dict_per_obj"].values():
-            discard_before(output["non_cond_frame_outputs"], cutoff)
+        if bool(inference_state.get("select_available_non_cond_memories", False)):
+            capacity = retention.policy.non_conditioning_capacity
+            retention.evicted_frames += discard_oldest_excess(
+                inference_state["output_dict"]["non_cond_frame_outputs"], capacity
+            )
+            for output in inference_state["output_dict_per_obj"].values():
+                discard_oldest_excess(output["non_cond_frame_outputs"], capacity)
+        else:
+            retention.evicted_frames += discard_before(inference_state["output_dict"]["non_cond_frame_outputs"], cutoff)
+            for output in inference_state["output_dict_per_obj"].values():
+                discard_before(output["non_cond_frame_outputs"], cutoff)
         discard_before(inference_state["frames_already_tracked"], cutoff, pin_zero=True)
         retention.last_committed_frame = frame_idx
         retention.maximum_non_conditioning_frames = max(
@@ -1164,6 +1172,7 @@ class SAM2VideoPredictor(SAM2Base):
         *,
         adjusted_mask_logits: torch.Tensor | None = None,
         geometry_mask_delta: torch.Tensor | None = None,
+        write_memory: bool = True,
     ) -> CommittedVideoFrame:
         """Commit a predicted or replacement mask to the recurrent video state.
 
@@ -1195,6 +1204,27 @@ class SAM2VideoPredictor(SAM2Base):
             retention.require_next(pending.frame_idx, pending.reverse)
         if adjusted_mask_logits is not None and geometry_mask_delta is not None:
             raise ValueError("legacy replacement and geometry delta are mutually exclusive")
+        if not write_memory:
+            if adjusted_mask_logits is not None or geometry_mask_delta is not None:
+                raise ValueError("write_memory=False cannot be combined with mask adjustments")
+            if pending.storage_key != "non_cond_frame_outputs" or pending.memory_already_encoded:
+                raise ValueError("write_memory=False is only supported for non-conditioning tracking frames")
+            inference_state["select_available_non_cond_memories"] = True
+            # Re-tracking can leave memory from an earlier pass on this frame.
+            # The caller rejected the frame, so later frames must not read it.
+            inference_state["output_dict"]["non_cond_frame_outputs"].pop(pending.frame_idx, None)
+            for obj_output_dict in inference_state["output_dict_per_obj"].values():
+                obj_output_dict["non_cond_frame_outputs"].pop(pending.frame_idx, None)
+            inference_state["frames_already_tracked"][pending.frame_idx] = {
+                "reverse": pending.reverse
+            }
+            self._retain_forward_history(inference_state, pending.frame_idx)
+            inference_state["pending_frame_commit"] = None
+            return CommittedVideoFrame(
+                frame_idx=pending.frame_idx,
+                object_ids=pending.object_ids,
+                mask_logits=prediction.mask_logits,
+            )
 
         # Prepare a separate output before encoding. Invalid adjustments or an
         # encoder failure must not mutate the pending prediction's stored masks.
@@ -1461,6 +1491,7 @@ class SAM2VideoPredictor(SAM2Base):
         inference_state["consolidated_frame_inds"]["non_cond_frame_outputs"].clear()
         inference_state["tracking_has_started"] = False
         inference_state["frames_already_tracked"].clear()
+        inference_state["select_available_non_cond_memories"] = False
 
     def _get_image_feature(
         self, inference_state, frame_idx, batch_size, *, preserve_compiled_outputs: bool = False
@@ -1643,6 +1674,9 @@ class SAM2VideoPredictor(SAM2Base):
                 track_in_reverse=reverse,
                 run_mem_encoder=run_mem_encoder,
                 prev_sam_mask_logits=prev_sam_mask_logits,
+                select_available_non_cond_memories=bool(
+                    inference_state.get("select_available_non_cond_memories", False)
+                ),
             )
 
         # optionally offload the output to CPU memory to save GPU space
