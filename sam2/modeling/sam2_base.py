@@ -4,8 +4,14 @@
 # This source code is licensed under the license found in the
 # LICENSE file in the root directory of this source tree.
 
+import weakref
+
 import torch
+import weakref
+
 import torch.distributed
+import weakref
+
 import torch.nn.functional as F
 
 from sam2.modeling.sam.mask_decoder import MaskDecoder
@@ -191,6 +197,9 @@ class SAM2Base(torch.nn.Module):
         # Perceiver
         self.spatial_perceiver = spatial_perceiver
 
+        self._mem_pos_embed_cache = None
+        self._empty_prompt_cache = None
+
         # Model compilation
         self.compile_video_pipeline_enabled = compile_video_pipeline
         if compile_video_pipeline:
@@ -320,6 +329,7 @@ class SAM2Base(torch.nn.Module):
         mask_inputs=None,
         high_res_features=None,
         multimask_output=False,
+        return_high_res_multimasks=True,
     ):
         """
         Forward SAM prompt encoders and mask heads.
@@ -366,41 +376,75 @@ class SAM2Base(torch.nn.Module):
         assert backbone_features.size(2) == self.sam_image_embedding_size
         assert backbone_features.size(3) == self.sam_image_embedding_size
 
-        # a) Handle point prompts
-        if point_inputs is not None:
-            sam_point_coords = point_inputs["point_coords"]
-            sam_point_labels = point_inputs["point_labels"]
-            assert sam_point_coords.size(0) == B and sam_point_labels.size(0) == B
-        else:
-            # If no points are provide, pad with an empty point (with label -1)
-            sam_point_coords = torch.zeros(B, 1, 2, device=device)
-            sam_point_labels = -torch.ones(B, 1, dtype=torch.int32, device=device)
+        # a) Handle point and mask prompts (cache the constant empty tracking prompt in eval)
+        sparse_embeddings = None
+        dense_embeddings = None
+        empty_prompt_key = None
+        if (
+            point_inputs is None
+            and mask_inputs is None
+            and not self.training
+            and not torch.compiler.is_compiling()
+        ):
+            autocast_on = torch.is_autocast_enabled(device.type)
+            autocast_dtype = torch.get_autocast_dtype(device.type) if autocast_on else None
+            not_a_pt = self.sam_prompt_encoder.not_a_point_embed.weight
+            no_mask = self.sam_prompt_encoder.no_mask_embed.weight
+            empty_prompt_key = (
+                B,
+                device,
+                not_a_pt.dtype,
+                autocast_on,
+                autocast_dtype,
+                getattr(not_a_pt, "_version", -1),
+                getattr(no_mask, "_version", -1),
+            )
+            cached_prompt = getattr(self, "_empty_prompt_cache", None)
+            if cached_prompt is not None and cached_prompt[0] == empty_prompt_key:
+                sparse_embeddings, dense_embeddings = cached_prompt[1]
 
-        # b) Handle mask prompts
-        if mask_inputs is not None:
-            # If mask_inputs is provided, downsize it into low-res mask input if needed
-            # and feed it as a dense mask prompt into the SAM mask encoder
-            assert len(mask_inputs.shape) == 4 and mask_inputs.shape[:2] == (B, 1)
-            if mask_inputs.shape[-2:] != self.sam_prompt_encoder.mask_input_size:
-                sam_mask_prompt = F.interpolate(
-                    mask_inputs.float(),
-                    size=self.sam_prompt_encoder.mask_input_size,
-                    align_corners=False,
-                    mode="bilinear",
-                    antialias=True,  # use antialias for downsampling
-                )
+        if sparse_embeddings is None:
+            if point_inputs is not None:
+                sam_point_coords = point_inputs["point_coords"]
+                sam_point_labels = point_inputs["point_labels"]
+                assert sam_point_coords.size(0) == B and sam_point_labels.size(0) == B
             else:
-                sam_mask_prompt = mask_inputs
-        else:
-            # Otherwise, simply feed None (and SAM's prompt encoder will add
-            # a learned `no_mask_embed` to indicate no mask input in this case).
-            sam_mask_prompt = None
+                # If no points are provide, pad with an empty point (with label -1)
+                sam_point_coords = torch.zeros(B, 1, 2, device=device)
+                sam_point_labels = -torch.ones(B, 1, dtype=torch.int32, device=device)
 
-        sparse_embeddings, dense_embeddings = self.sam_prompt_encoder(
-            points=(sam_point_coords, sam_point_labels),
-            boxes=None,
-            masks=sam_mask_prompt,
-        )
+            # b) Handle mask prompts
+            if mask_inputs is not None:
+                # If mask_inputs is provided, downsize it into low-res mask input if needed
+                # and feed it as a dense mask prompt into the SAM mask encoder
+                assert len(mask_inputs.shape) == 4 and mask_inputs.shape[:2] == (B, 1)
+                if mask_inputs.shape[-2:] != self.sam_prompt_encoder.mask_input_size:
+                    sam_mask_prompt = F.interpolate(
+                        mask_inputs.float(),
+                        size=self.sam_prompt_encoder.mask_input_size,
+                        align_corners=False,
+                        mode="bilinear",
+                        antialias=True,  # use antialias for downsampling
+                    )
+                else:
+                    sam_mask_prompt = mask_inputs
+            else:
+                # Otherwise, simply feed None (and SAM's prompt encoder will add
+                # a learned `no_mask_embed` to indicate no mask input in this case).
+                sam_mask_prompt = None
+
+            sparse_embeddings, dense_embeddings = self.sam_prompt_encoder(
+                points=(sam_point_coords, sam_point_labels),
+                boxes=None,
+                masks=sam_mask_prompt,
+            )
+            if empty_prompt_key is not None:
+                sparse_embeddings = sparse_embeddings.clone()
+                dense_embeddings = dense_embeddings.clone()
+                self._empty_prompt_cache = (
+                    empty_prompt_key,
+                    (sparse_embeddings, dense_embeddings),
+                )
         (
             low_res_multimasks,
             ious,
@@ -429,23 +473,46 @@ class SAM2Base(torch.nn.Module):
         # convert masks from possibly bfloat16 (or float16) to float32
         # (older PyTorch versions before 2.1 don't support `interpolate` on bf16)
         low_res_multimasks = low_res_multimasks.float()
-        high_res_multimasks = F.interpolate(
-            low_res_multimasks,
-            size=(self.image_size, self.image_size),
-            mode="bilinear",
-            align_corners=False,
-        )
 
         sam_output_token = sam_output_tokens[:, 0]
         if multimask_output:
             # take the best mask prediction (with the highest IoU estimation)
             best_iou_inds = torch.argmax(ious, dim=-1)
-            batch_inds = torch.arange(B, device=device)
-            low_res_masks = low_res_multimasks[batch_inds, best_iou_inds].unsqueeze(1)
-            high_res_masks = high_res_multimasks[batch_inds, best_iou_inds].unsqueeze(1)
-            if sam_output_tokens.size(1) > 1:
-                sam_output_token = sam_output_tokens[batch_inds, best_iou_inds]
+            if B == 1:
+                low_res_masks = low_res_multimasks[0, best_iou_inds].unsqueeze(1)
+                if sam_output_tokens.size(1) > 1:
+                    sam_output_token = sam_output_tokens[0, best_iou_inds]
+            else:
+                batch_inds = torch.arange(B, device=device)
+                low_res_masks = low_res_multimasks[batch_inds, best_iou_inds].unsqueeze(1)
+                if sam_output_tokens.size(1) > 1:
+                    sam_output_token = sam_output_tokens[batch_inds, best_iou_inds]
+            if return_high_res_multimasks:
+                high_res_multimasks = F.interpolate(
+                    low_res_multimasks,
+                    size=(self.image_size, self.image_size),
+                    mode="bilinear",
+                    align_corners=False,
+                )
+                if B == 1:
+                    high_res_masks = high_res_multimasks[0, best_iou_inds].unsqueeze(1)
+                else:
+                    high_res_masks = high_res_multimasks[batch_inds, best_iou_inds].unsqueeze(1)
+            else:
+                high_res_multimasks = None
+                high_res_masks = F.interpolate(
+                    low_res_masks,
+                    size=(self.image_size, self.image_size),
+                    mode="bilinear",
+                    align_corners=False,
+                )
         else:
+            high_res_multimasks = F.interpolate(
+                low_res_multimasks,
+                size=(self.image_size, self.image_size),
+                mode="bilinear",
+                align_corners=False,
+            )
             low_res_masks, high_res_masks = low_res_multimasks, high_res_multimasks
 
         # Extract object pointer from the SAM output token (with occlusion handling)
@@ -650,31 +717,39 @@ class SAM2Base(torch.nn.Module):
                         out = unselected_cond_outputs.get(prev_frame_idx, None)
                     t_pos_and_prevs.append((t_pos, out))
 
+            spatial_t_pos = []
+            shared_pos_base = None
+            shared_pos_shape = None
+            shared_pos_dtype = None
+            can_cache_pos = not self.training and not self.add_tpos_enc_to_obj_ptrs
             for t_pos, prev in t_pos_and_prevs:
                 if prev is None:
                     continue  # skip padding frames
                 # "maskmem_features" might have been offloaded to CPU in demo use cases,
                 # so we load it back to GPU (it's a no-op if it's already on GPU).
-                feats = prev["maskmem_features"].to(device, non_blocking=True)
+                feats = prev["maskmem_features"]
+                if feats.device != device:
+                    feats = feats.to(device, non_blocking=True)
                 if feats.ndim == 3:  # (B, HW, C) because of spatial perceiver
                     to_cat_memory.append(feats.permute(1, 0, 2))
                 else:  # (B, C, H, W)
                     to_cat_memory.append(feats.flatten(2).permute(2, 0, 1))
-                # Spatial positional encoding (it might have been offloaded to CPU in eval)
-                maskmem_enc = prev["maskmem_pos_enc"][-1].to(device)
-                if maskmem_enc.ndim == 3:  # (B, HW, C) because of spatial perceiver
-                    maskmem_enc = maskmem_enc.permute(1, 0, 2)
-                else:  # (B, C, H, W)
-                    maskmem_enc = maskmem_enc.flatten(2).permute(2, 0, 1)
-                # Temporal positional encoding
-                maskmem_enc = (
-                    maskmem_enc + self.maskmem_tpos_enc[self.num_maskmem - t_pos - 1]
-                )
-                to_cat_memory_pos_embed.append(maskmem_enc)
+                spatial_t_pos.append((t_pos, prev["maskmem_pos_enc"][-1]))
+                if can_cache_pos:
+                    raw_enc = prev["maskmem_pos_enc"][-1]
+                    base = raw_enc._base if raw_enc._base is not None else raw_enc
+                    if shared_pos_base is None:
+                        shared_pos_base = base
+                        shared_pos_shape = raw_enc.shape
+                        shared_pos_dtype = raw_enc.dtype
+                    elif base is not shared_pos_base or raw_enc.shape != shared_pos_shape:
+                        can_cache_pos = False
 
             num_spatial_mem = len(to_cat_memory)
 
             # Construct the list of past object pointers
+            obj_ptrs = None
+            pos_list = None
             if self.use_obj_ptrs_in_encoder:
                 max_obj_ptrs_in_encoder = min(num_frames, self.max_obj_ptrs_in_encoder)
                 # First add those object pointers from selected conditioning frames
@@ -726,11 +801,56 @@ class SAM2Base(torch.nn.Module):
                     pos_list, ptrs_list = zip(*pos_and_ptrs)
                     # stack object pointers along dim=0 into [ptr_seq_len, B, C] shape
                     obj_ptrs = torch.stack(
-                        [ptr.to(device, non_blocking=True) for ptr in ptrs_list],
+                        [
+                            ptr if ptr.device == device else ptr.to(device, non_blocking=True)
+                            for ptr in ptrs_list
+                        ],
                         dim=0,
                     )
-                    # a temporal positional embedding based on how far each object pointer is from
-                    # the current frame (sine embedding normalized by the max pointer num).
+                    if self.mem_dim < C:
+                        # split a pointer into (C // self.mem_dim) tokens for self.mem_dim < C
+                        obj_ptrs = obj_ptrs.reshape(
+                            -1, B, C // self.mem_dim, self.mem_dim
+                        )
+                        obj_ptrs = obj_ptrs.permute(0, 2, 1, 3).flatten(0, 1)
+                    to_cat_memory.append(obj_ptrs)
+                    num_obj_ptr_tokens = obj_ptrs.shape[0]
+                else:
+                    num_obj_ptr_tokens = 0
+
+            # Build or reuse memory_pos_embed (constant across steady-state frames when
+            # spatial pos enc is shared and object pointers have no temporal PE).
+            memory_pos_embed = None
+            cache_key = None
+            if can_cache_pos and shared_pos_base is not None:
+                tpos_ver = getattr(self.maskmem_tpos_enc, "_version", -1)
+                ptr_dtype = obj_ptrs.dtype if obj_ptrs is not None else None
+                cache_key = (
+                    tuple(t_pos for t_pos, _ in spatial_t_pos),
+                    shared_pos_shape,
+                    shared_pos_dtype,
+                    B,
+                    device,
+                    num_obj_ptr_tokens,
+                    ptr_dtype,
+                    tpos_ver,
+                )
+                cached = getattr(self, "_mem_pos_embed_cache", None)
+                if cached is not None and cached[0] == cache_key and cached[1]() is shared_pos_base:
+                    memory_pos_embed = cached[2]
+
+            if memory_pos_embed is None:
+                for t_pos, raw_enc in spatial_t_pos:
+                    maskmem_enc = raw_enc if raw_enc.device == device else raw_enc.to(device)
+                    if maskmem_enc.ndim == 3:  # (B, HW, C) because of spatial perceiver
+                        maskmem_enc = maskmem_enc.permute(1, 0, 2)
+                    else:  # (B, C, H, W)
+                        maskmem_enc = maskmem_enc.flatten(2).permute(2, 0, 1)
+                    maskmem_enc = (
+                        maskmem_enc + self.maskmem_tpos_enc[self.num_maskmem - t_pos - 1]
+                    )
+                    to_cat_memory_pos_embed.append(maskmem_enc)
+                if obj_ptrs is not None:
                     if self.add_tpos_enc_to_obj_ptrs:
                         t_diff_max = max_obj_ptrs_in_encoder - 1
                         tpos_dim = C if self.proj_tpos_enc_in_obj_ptrs else self.mem_dim
@@ -738,20 +858,18 @@ class SAM2Base(torch.nn.Module):
                         obj_pos = get_1d_sine_pe(obj_pos / t_diff_max, dim=tpos_dim)
                         obj_pos = self.obj_ptr_tpos_proj(obj_pos)
                         obj_pos = obj_pos.unsqueeze(1).expand(-1, B, self.mem_dim)
+                        if self.mem_dim < C:
+                            obj_pos = obj_pos.repeat_interleave(C // self.mem_dim, dim=0)
                     else:
-                        obj_pos = obj_ptrs.new_zeros(len(pos_list), B, self.mem_dim)
-                    if self.mem_dim < C:
-                        # split a pointer into (C // self.mem_dim) tokens for self.mem_dim < C
-                        obj_ptrs = obj_ptrs.reshape(
-                            -1, B, C // self.mem_dim, self.mem_dim
-                        )
-                        obj_ptrs = obj_ptrs.permute(0, 2, 1, 3).flatten(0, 1)
-                        obj_pos = obj_pos.repeat_interleave(C // self.mem_dim, dim=0)
-                    to_cat_memory.append(obj_ptrs)
+                        obj_pos = obj_ptrs.new_zeros(num_obj_ptr_tokens, B, self.mem_dim)
                     to_cat_memory_pos_embed.append(obj_pos)
-                    num_obj_ptr_tokens = obj_ptrs.shape[0]
-                else:
-                    num_obj_ptr_tokens = 0
+                memory_pos_embed = torch.cat(to_cat_memory_pos_embed, dim=0)
+                if cache_key is not None and shared_pos_base is not None:
+                    self._mem_pos_embed_cache = (
+                        cache_key,
+                        weakref.ref(shared_pos_base),
+                        memory_pos_embed,
+                    )
         else:
             # for initial conditioning frames, encode them without using any previous memory
             if self.directly_add_no_mem_embed:
@@ -764,10 +882,10 @@ class SAM2Base(torch.nn.Module):
             to_cat_memory = [self.no_mem_embed.expand(1, B, self.mem_dim)]
             to_cat_memory_pos_embed = [self.no_mem_pos_enc.expand(1, B, self.mem_dim)]
             num_spatial_mem = len(to_cat_memory)
+            memory_pos_embed = torch.cat(to_cat_memory_pos_embed, dim=0)
 
         # Step 2: Concatenate the memories and forward through the transformer encoder
         memory = torch.cat(to_cat_memory, dim=0)
-        memory_pos_embed = torch.cat(to_cat_memory_pos_embed, dim=0)
 
         pix_feat_with_mem = self.memory_attention(
             curr=current_vision_feats,
@@ -901,6 +1019,7 @@ class SAM2Base(torch.nn.Module):
                 mask_inputs=mask_inputs,
                 high_res_features=high_res_features,
                 multimask_output=multimask_output,
+                return_high_res_multimasks=False,
             )
 
         return current_out, sam_outputs, high_res_features, pix_feat

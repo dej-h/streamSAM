@@ -58,7 +58,9 @@ def _store_inference_tensor(tensor: torch.Tensor, storage_device: torch.device |
     cannot observe CUDA stream ordering, so a device-to-host copy must finish
     before returning. GPU consumers retain the existing asynchronous transfers.
     """
-    destination = torch.device(storage_device)
+    destination = storage_device if isinstance(storage_device, torch.device) else torch.device(storage_device)
+    if tensor.device == destination:
+        return tensor
     return tensor.to(destination, non_blocking=destination.type != "cpu")
 
 
@@ -915,13 +917,18 @@ class SAM2VideoPredictor(SAM2Base):
     @torch.inference_mode()
     def propagate_in_video_preflight(self, inference_state):
         """Prepare inference_state and consolidate temporary outputs before tracking."""
+        temp_output_dict_per_obj = inference_state["temp_output_dict_per_obj"]
+        if inference_state["tracking_has_started"] and not any(
+            d["cond_frame_outputs"] or d["non_cond_frame_outputs"]
+            for d in temp_output_dict_per_obj.values()
+        ):
+            return
         # Tracking has started and we don't allow adding new objects until session is reset.
         inference_state["tracking_has_started"] = True
         batch_size = self._get_obj_num(inference_state)
 
         # Consolidate per-object temporary outputs in "temp_output_dict_per_obj" and
         # add them into "output_dict".
-        temp_output_dict_per_obj = inference_state["temp_output_dict_per_obj"]
         output_dict = inference_state["output_dict"]
         # "consolidated_frame_inds" contains indices of those frames where consolidated
         # temporary outputs have been added (either in this call or any previous calls
@@ -1680,9 +1687,8 @@ class SAM2VideoPredictor(SAM2Base):
     ):
         """Compute the image features on a given frame."""
         # Look up in the cache first
-        image, backbone_out = inference_state["cached_features"].get(
-            frame_idx, (None, None)
-        )
+        cached_features = inference_state["cached_features"]
+        image, backbone_out = cached_features.get(frame_idx, (None, None))
         if backbone_out is None:
             # Cache miss -- we will run inference on a single image
             device = inference_state["device"]
@@ -1711,23 +1717,42 @@ class SAM2VideoPredictor(SAM2Base):
             # Cache the most recent frame's feature (for repeated interactions with
             # a frame; we can use an LRU cache for more frames in the future).
             inference_state["cached_features"] = {frame_idx: (image, backbone_out)}
+            inference_state["_prepared_features_cache"] = None
+        else:
+            prepared_cache = inference_state.get("_prepared_features_cache")
+            if (
+                prepared_cache is not None
+                and prepared_cache[0] == frame_idx
+                and prepared_cache[1] == batch_size
+                and prepared_cache[2] is backbone_out
+            ):
+                return prepared_cache[3]
 
         # expand the features to have the same dimension as the number of objects
-        expanded_image = image.expand(batch_size, -1, -1, -1)
-        expanded_backbone_out = {
-            "backbone_fpn": backbone_out["backbone_fpn"].copy(),
-            "vision_pos_enc": backbone_out["vision_pos_enc"].copy(),
-        }
-        for i, feat in enumerate(expanded_backbone_out["backbone_fpn"]):
-            expanded_backbone_out["backbone_fpn"][i] = feat.expand(
-                batch_size, -1, -1, -1
-            )
-        for i, pos in enumerate(expanded_backbone_out["vision_pos_enc"]):
-            pos = pos.expand(batch_size, -1, -1, -1)
-            expanded_backbone_out["vision_pos_enc"][i] = pos
+        if image.size(0) == batch_size:
+            expanded_image = image
+            expanded_backbone_out = backbone_out
+        else:
+            expanded_image = image.expand(batch_size, -1, -1, -1)
+            expanded_backbone_out = {
+                "backbone_fpn": [
+                    feat.expand(batch_size, -1, -1, -1)
+                    for feat in backbone_out["backbone_fpn"]
+                ],
+                "vision_pos_enc": [
+                    pos.expand(batch_size, -1, -1, -1)
+                    for pos in backbone_out["vision_pos_enc"]
+                ],
+            }
 
         features = self._prepare_backbone_features(expanded_backbone_out)
         features = (expanded_image,) + features
+        inference_state["_prepared_features_cache"] = (
+            frame_idx,
+            batch_size,
+            backbone_out,
+            features,
+        )
         return features
 
     def _encode_image_feature(

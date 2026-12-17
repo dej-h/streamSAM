@@ -64,6 +64,7 @@ class PromptEncoder(nn.Module):
             nn.Conv2d(mask_in_chans, embed_dim, kernel_size=1),
         )
         self.no_mask_embed = nn.Embedding(1, embed_dim)
+        self._dense_pe_cache = None
 
     def get_dense_pe(self) -> torch.Tensor:
         """
@@ -74,6 +75,20 @@ class PromptEncoder(nn.Module):
           torch.Tensor: Positional encoding with shape
             1x(embed_dim)x(embedding_h)x(embedding_w)
         """
+        if not self.training and not torch.compiler.is_compiling():
+            mat = self.pe_layer.positional_encoding_gaussian_matrix
+            key = (
+                self.image_embedding_size,
+                mat.device,
+                mat.dtype,
+                getattr(mat, "_version", -1),
+            )
+            cached = getattr(self, "_dense_pe_cache", None)
+            if cached is not None and cached[0] == key:
+                return cached[1]
+            pe = self.pe_layer(self.image_embedding_size).unsqueeze(0)
+            self._dense_pe_cache = (key, pe)
+            return pe
         return self.pe_layer(self.image_embedding_size).unsqueeze(0)
 
     def _embed_points(
