@@ -77,7 +77,7 @@ kernel timings.
 
 - image encoder with CUDA Graph replay;
 - dynamic memory attention without CUDA Graph output reuse;
-- prompt encoder;
+- prompt encoder with dynamic shapes so successive clicks can reuse a graph;
 - spatial perceiver;
 - memory encoder.
 

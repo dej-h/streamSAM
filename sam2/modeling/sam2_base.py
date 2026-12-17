@@ -214,13 +214,14 @@ class SAM2Base(torch.nn.Module):
             self._compile_module_forward(
                 self.image_encoder, dynamic=False, use_cuda_graphs=True
             )
-            # Memory token counts vary as object pointers accumulate, while prompt
-            # and mask shapes come from a small finite set of interaction modes.
+            # Memory token counts vary as object pointers accumulate. Each click
+            # also changes the point count. Static prompt shapes exhaust Dynamo's
+            # recompilation limit on the ninth click in a frozen preview.
             self._compile_module_forward(
                 self.memory_attention, dynamic=True, use_cuda_graphs=False
             )
             self._compile_module_forward(
-                self.sam_prompt_encoder, dynamic=False, use_cuda_graphs=False
+                self.sam_prompt_encoder, dynamic=True, use_cuda_graphs=False
             )
             if compile_mask_decoder:
                 # Experimental: compiling the decoder materially changes masks
