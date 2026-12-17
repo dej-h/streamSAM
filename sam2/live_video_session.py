@@ -333,6 +333,7 @@ class LiveVideoSession(Generic[_MaskArray]):
             finally:
                 self._predictor.reset_state(self._state)
                 self._state["cached_features"].clear()
+                self._state.pop("_prepared_features_cache", None)
                 self._state["constants"].clear()
 
     def __enter__(self) -> LiveVideoSession[_MaskArray]:
