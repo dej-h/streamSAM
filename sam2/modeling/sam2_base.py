@@ -1064,7 +1064,7 @@ class SAM2Base(torch.nn.Module):
         # is predicted to be occluded (i.e. no object is appearing in the frame)
         if self.no_obj_embed_spatial is not None:
             is_obj_appearing = (object_score_logits > 0).float()
-            maskmem_features = maskmem_features + (
+            maskmem_features += (
                 1 - is_obj_appearing[..., None, None]
             ) * self.no_obj_embed_spatial[..., None, None].expand(
                 *maskmem_features.shape
