@@ -105,6 +105,7 @@ class _PendingVideoFrameCommit:
     memory_already_encoded: bool
     reverse: bool
     alternates: dict[object, "_PendingVideoFrameCommit"] = field(default_factory=dict)
+    reprompted_obj_idx: int | None = None
 
 
 def _memory_before(output_dict, frame_idx: int, reverse: bool):
@@ -1191,7 +1192,9 @@ class SAM2VideoPredictor(SAM2Base):
         Does not touch ``cond_frame_outputs``, ``point_inputs_per_obj``,
         ``consolidated_frame_inds``, or ``forward_history_retention``. The returned
         candidate can be passed to :meth:`commit_video_frame`, or discarded by
-        committing the original ``prediction`` instead.
+        committing the original ``prediction`` instead. Accepting the candidate
+        applies the model's point-prompt memory policy only to ``obj_id``.
+        The frame remains a non-conditioning frame.
         """
         pending = inference_state.get("pending_frame_commit")
         if not isinstance(pending, _PendingVideoFrameCommit):
@@ -1325,6 +1328,7 @@ class SAM2VideoPredictor(SAM2Base):
             pred_masks_high_res=new_high_res,
             memory_already_encoded=False,
             reverse=pending.reverse,
+            reprompted_obj_idx=obj_idx,
         )
         pending.alternates[alt_token] = alt_pending
         return VideoFramePrediction(
@@ -1502,10 +1506,11 @@ class SAM2VideoPredictor(SAM2Base):
                         mask_was_adjusted
                         or active.storage_key == "cond_frame_outputs"
                     ),
+                    reprompted_obj_idx=active.reprompted_obj_idx,
                 )
             current_out["maskmem_features"] = maskmem_features
             current_out["maskmem_pos_enc"] = maskmem_pos_enc
-            if not pending.memory_already_encoded:
+            if not active.memory_already_encoded:
                 # The prediction keeps its score on the compute device until
                 # memory encoding consumes it. Apply the storage policy on commit.
                 current_out["object_score_logits"] = _store_inference_tensor(
@@ -1881,6 +1886,7 @@ class SAM2VideoPredictor(SAM2Base):
         high_res_masks,
         object_score_logits,
         is_mask_from_pts,
+        reprompted_obj_idx: int | None = None,
     ):
         """
         Run the memory encoder on `high_res_masks`. This is usually after applying
@@ -1897,6 +1903,7 @@ class SAM2VideoPredictor(SAM2Base):
             pred_masks_high_res=high_res_masks,
             object_score_logits=object_score_logits,
             is_mask_from_pts=is_mask_from_pts,
+            reprompted_obj_idx=reprompted_obj_idx,
         )
 
         # optionally offload the output to CPU memory to save GPU space
