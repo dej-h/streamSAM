@@ -10,7 +10,8 @@ from typing import Final, Literal
 
 import torch
 
-from sam2.utils.video_stream import FrameSource
+from sam2.utils.rgb_preprocessing import preprocess_rgb
+from sam2.utils.video_stream import FrameSource, RgbFrameSource
 
 
 # Two slots are the minimum for overlap: inference owns one frame while the
@@ -46,6 +47,7 @@ class _StagingSlot:
     device_tensor: torch.Tensor
     copy_started_event: torch.cuda.Event
     copy_finished_event: torch.cuda.Event
+    ready_event: torch.cuda.Event
     consumed_event: torch.cuda.Event
     state: _SlotState = "free"
     frame_idx: int | None = None
@@ -94,7 +96,10 @@ class GpuFrameLease:
 
 
 class GpuFrameStager:
-    """Stage normalized CPU frames through a fixed pinned and GPU buffer pool."""
+    """Stage native RGB and resize on the transfer stream in a bounded slot pool.
+
+    External sources that supply only normalized frames keep their float32 slots.
+    """
 
     def __init__(
         self,
@@ -108,8 +113,12 @@ class GpuFrameStager:
         if slot_count < 2:
             raise ValueError("GPU frame staging requires at least two slots")
 
-        image_size = frame_source.metadata.image_size
-        frame_shape = (3, image_size, image_size)
+        metadata = frame_source.metadata
+        self._image_size = metadata.image_size
+        frame_shape = (3, metadata.image_size, metadata.image_size)
+        self._rgb_source = frame_source if isinstance(frame_source, RgbFrameSource) else None
+        host_shape = (metadata.video_height, metadata.video_width, 3) if self._rgb_source is not None else frame_shape
+        host_dtype = torch.uint8 if self._rgb_source is not None else torch.float32
         self._frame_source = frame_source
         self._device = device
         self._condition = threading.Condition()
@@ -134,26 +143,31 @@ class GpuFrameStager:
 
         with torch.cuda.device(device):
             self._transfer_stream = torch.cuda.Stream(device=device)
-            self._slots = tuple(
-                _StagingSlot(
-                    slot_index=slot_index,
-                    host_tensor=torch.empty(
-                        frame_shape,
-                        dtype=torch.float32,
-                        device="cpu",
-                        pin_memory=True,
-                    ),
-                    device_tensor=torch.empty(
-                        frame_shape,
-                        dtype=torch.float32,
-                        device=device,
-                    ),
-                    copy_started_event=torch.cuda.Event(enable_timing=True),
-                    copy_finished_event=torch.cuda.Event(enable_timing=True),
-                    consumed_event=torch.cuda.Event(enable_timing=False),
+            with torch.cuda.stream(self._transfer_stream):
+                if self._rgb_source is not None:
+                    self._mean = self._rgb_source.mean.to(device)
+                    self._std = self._rgb_source.std.to(device)
+                self._slots = tuple(
+                    _StagingSlot(
+                        slot_index=slot_index,
+                        host_tensor=torch.empty(
+                            host_shape,
+                            dtype=host_dtype,
+                            device="cpu",
+                            pin_memory=True,
+                        ),
+                        device_tensor=torch.empty(
+                            frame_shape,
+                            dtype=torch.float32,
+                            device=device,
+                        ),
+                        copy_started_event=torch.cuda.Event(enable_timing=True),
+                        copy_finished_event=torch.cuda.Event(enable_timing=True),
+                        ready_event=torch.cuda.Event(enable_timing=False),
+                        consumed_event=torch.cuda.Event(enable_timing=False),
+                    )
+                    for slot_index in range(slot_count)
                 )
-                for slot_index in range(slot_count)
-            )
 
         self._pinned_host_bytes = sum(
             slot.host_tensor.numel() * slot.host_tensor.element_size()
@@ -232,9 +246,12 @@ class GpuFrameStager:
                 self._condition.wait()
 
         # This inserts a dependency into the inference stream without blocking
-        # the CPU. The following model kernels cannot read the slot before H2D
-        # has completed on the transfer stream.
-        torch.cuda.current_stream(self._device).wait_event(slot.copy_finished_event)
+        # the CPU. The following model kernels cannot read the slot before the
+        # transfer stream finishes both the copy and the resize.
+        consumer = torch.cuda.current_stream(self._device)
+        consumer.wait_event(slot.ready_event)
+        # The allocator must also respect queued reads if the pool closes.
+        slot.device_tensor.record_stream(consumer)
         return GpuFrameLease(self, slot)
 
     def restart_forward_prefetch(self, rewind_source: Callable[[], bool]) -> None:
@@ -325,7 +342,10 @@ class GpuFrameStager:
 
                 self._prepare_slot_for_write(slot, previous_state)
                 try:
-                    source_frame = self._frame_source[frame_idx]
+                    source_frame = (
+                        self._rgb_source.read_rgb(frame_idx)
+                        if self._rgb_source is not None else self._frame_source[frame_idx]
+                    )
                     self._validate_source_frame(source_frame, slot)
                 except Exception as error:
                     # An unreadable future input is local to this frame. Keep
@@ -346,8 +366,17 @@ class GpuFrameStager:
 
                 with torch.cuda.stream(self._transfer_stream):
                     slot.copy_started_event.record(self._transfer_stream)
-                    slot.device_tensor.copy_(slot.host_tensor, non_blocking=True)
-                    slot.copy_finished_event.record(self._transfer_stream)
+                    if self._rgb_source is not None:
+                        rgb = slot.host_tensor.to(self._device, non_blocking=True)
+                        slot.copy_finished_event.record(self._transfer_stream)
+                        preprocess_rgb(
+                            rgb, self._image_size, self._mean, self._std, out=slot.device_tensor
+                        )
+                        del rgb
+                    else:
+                        slot.device_tensor.copy_(slot.host_tensor, non_blocking=True)
+                        slot.copy_finished_event.record(self._transfer_stream)
+                    slot.ready_event.record(self._transfer_stream)
                 slot.transfer_timing_pending = True
 
                 with self._condition:
@@ -407,7 +436,7 @@ class GpuFrameStager:
         if previous_state == "retiring":
             slot.consumed_event.synchronize()
         elif previous_state == "ready":
-            slot.copy_finished_event.synchronize()
+            slot.ready_event.synchronize()
         self._record_transfer_timing(slot)
 
     def _record_transfer_timing(self, slot: _StagingSlot) -> None:
