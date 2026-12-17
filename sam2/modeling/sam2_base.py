@@ -21,6 +21,7 @@ from sam2.modeling.sam.transformer import (
     TwoWayTransformer,
 )
 from sam2.modeling.sam2_utils import get_1d_sine_pe, MLP, select_closest_cond_frames
+from sam2.utils.cuda_graph_runner import CapturedGraphEntry
 
 from torch.nn.init import trunc_normal_
 
@@ -199,6 +200,9 @@ class SAM2Base(torch.nn.Module):
 
         self._mem_pos_embed_cache = None
         self._empty_prompt_cache = None
+        self._enable_cuda_graph_runners = bool(compile_video_pipeline)
+        self._sam_graph_pool = None
+        self._sam_heads_graph = None
 
         # Model compilation
         self.compile_video_pipeline_enabled = compile_video_pipeline
@@ -445,6 +449,119 @@ class SAM2Base(torch.nn.Module):
                     empty_prompt_key,
                     (sparse_embeddings, dense_embeddings),
                 )
+        image_pe = self.sam_prompt_encoder.get_dense_pe()
+        if (
+            getattr(self, "_enable_cuda_graph_runners", False)
+            and point_inputs is None
+            and mask_inputs is None
+            and multimask_output
+            and not return_high_res_multimasks
+            and high_res_features is not None
+            and len(high_res_features) == 2
+            and not self.training
+            and not torch.is_grad_enabled()
+            and not torch.compiler.is_compiling()
+            and device.type == "cuda"
+        ):
+            autocast_on = torch.is_autocast_enabled("cuda")
+            autocast_dtype = torch.get_autocast_dtype("cuda") if autocast_on else None
+            hr0, hr1 = high_res_features
+            graph_key = (
+                tuple(backbone_features.shape),
+                backbone_features.dtype,
+                tuple(hr0.shape),
+                hr0.dtype,
+                tuple(hr1.shape),
+                hr1.dtype,
+                device,
+                autocast_on,
+                autocast_dtype,
+                id(sparse_embeddings),
+                id(dense_embeddings),
+                id(image_pe),
+            )
+            entry = getattr(self, "_sam_heads_graph", None)
+            if entry is None or entry.key != graph_key:
+                if self._sam_graph_pool is None:
+                    self._sam_graph_pool = torch.cuda.graphs.graph_pool_handle()
+
+                def _run_heads(bf_in, hr0_in, hr1_in):
+                    (
+                        low_res_multi,
+                        ious_in,
+                        sam_tokens,
+                        obj_score,
+                    ) = self.sam_mask_decoder(
+                        image_embeddings=bf_in,
+                        image_pe=image_pe,
+                        sparse_prompt_embeddings=sparse_embeddings,
+                        dense_prompt_embeddings=dense_embeddings,
+                        multimask_output=True,
+                        repeat_image=False,
+                        high_res_features=[hr0_in, hr1_in],
+                    )
+                    if self.pred_obj_scores:
+                        appearing = obj_score > 0
+                        low_res_multi = torch.where(
+                            appearing[:, None, None],
+                            low_res_multi,
+                            NO_OBJ_SCORE,
+                        )
+                    low_res_multi = low_res_multi.float()
+                    best_inds = torch.argmax(ious_in, dim=-1)
+                    if B == 1:
+                        low_res = low_res_multi[0, best_inds].unsqueeze(1)
+                        tok = (
+                            sam_tokens[0, best_inds]
+                            if sam_tokens.size(1) > 1
+                            else sam_tokens[:, 0]
+                        )
+                    else:
+                        b_inds = torch.arange(B, device=device)
+                        low_res = low_res_multi[b_inds, best_inds].unsqueeze(1)
+                        tok = (
+                            sam_tokens[b_inds, best_inds]
+                            if sam_tokens.size(1) > 1
+                            else sam_tokens[:, 0]
+                        )
+                    high_res = F.interpolate(
+                        low_res,
+                        size=(self.image_size, self.image_size),
+                        mode="bilinear",
+                        align_corners=False,
+                    )
+                    ptr = self.obj_ptr_proj(tok)
+                    if self.pred_obj_scores:
+                        lam = obj_score.sigmoid() if self.soft_no_obj_ptr else appearing.float()
+                        if self.fixed_no_obj_ptr:
+                            ptr = lam * ptr
+                        ptr = ptr + (1 - lam) * self.no_obj_ptr
+                    return low_res, high_res, ptr, obj_score
+
+                entry = CapturedGraphEntry(
+                    graph_key,
+                    (backbone_features, hr0, hr1),
+                    _run_heads,
+                    device=device,
+                    autocast_enabled=autocast_on,
+                    autocast_dtype=autocast_dtype,
+                    pool=self._sam_graph_pool,
+                    keepalive=(sparse_embeddings, dense_embeddings, image_pe),
+                )
+                self._sam_heads_graph = entry
+            low_res_masks, high_res_masks, obj_ptr, object_score_logits = entry.replay(
+                (backbone_features, hr0, hr1)
+            )
+            return (
+                None,
+                None,
+                None,
+                low_res_masks,
+                high_res_masks,
+                obj_ptr,
+                object_score_logits,
+            )
+
         (
             low_res_multimasks,
             ious,
@@ -452,7 +569,7 @@ class SAM2Base(torch.nn.Module):
             object_score_logits,
         ) = self.sam_mask_decoder(
             image_embeddings=backbone_features,
-            image_pe=self.sam_prompt_encoder.get_dense_pe(),
+            image_pe=image_pe,
             sparse_prompt_embeddings=sparse_embeddings,
             dense_prompt_embeddings=dense_embeddings,
             multimask_output=multimask_output,
