@@ -248,6 +248,35 @@ def verify_live(predictor: SAM2VideoPredictor, video: Path, reference_path: Path
                       "preview_memory_encodes": 0, "approved_preview_matches_first_mask": True}))
 
 
+def verify_compiled_preview(predictor: SAM2VideoPredictor, video: Path) -> None:
+    """Vary the point count past Dynamo's static graph limit, then approve."""
+    from sam2.live_frame import CapturedFrame
+    from sam2.live_video_session import LivePromptPreview, LiveVideoSession
+
+    capture = cv2.VideoCapture(str(video))
+    try:
+        ok, bgr = capture.read()
+        assert ok
+    finally:
+        capture.release()
+    frame = CapturedFrame(bgr, 0, time.monotonic(), 0.0)
+    height, width = bgr.shape[:2]
+    points = np.random.default_rng(0).uniform(
+        (0, 0), (width, height), size=(64, 2)
+    ).astype(np.float32)
+    labels = (np.arange(len(points)) % 2 == 0).astype(np.int32)
+    with torch.inference_mode(), torch.autocast("cuda", dtype=torch.bfloat16):
+        with LivePromptPreview(predictor, frame) as preview:
+            for n in range(1, len(points) + 1):
+                mask = preview.preview_points(points[:n], labels=labels[:n])
+                assert mask.shape == (height, width)
+            assert not preview.preview_points(points[:0]).any()
+            assert np.array_equal(mask, preview.preview_points(points, labels=labels))
+        with LiveVideoSession(predictor, frame) as session:
+            approved = session.prompt_points(points, labels=labels)
+            assert np.array_equal(mask, approved.masks[0])
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--video", type=Path, required=True)
@@ -255,11 +284,15 @@ def main() -> None:
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--write-reference", type=Path)
     mode.add_argument("--reference", type=Path)
+    mode.add_argument("--compiled-preview", action="store_true")
     args = parser.parse_args()
     predictor = build_sam2_video_predictor(
         "edgetam.yaml", str(args.checkpoint), device="cuda", apply_postprocessing=False,
+        hydra_overrides_extra=["++model.compile_video_pipeline=true"] if args.compiled_preview else [],
     )
-    if args.write_reference:
+    if args.compiled_preview:
+        verify_compiled_preview(predictor, args.video)
+    elif args.write_reference:
         write_reference(predictor, args.video, args.write_reference)
     else:
         verify_live(predictor, args.video, args.reference)
