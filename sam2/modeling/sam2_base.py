@@ -906,6 +906,7 @@ class SAM2Base(torch.nn.Module):
         pred_masks_high_res,
         object_score_logits,
         is_mask_from_pts,
+        reprompted_obj_idx: int | None = None,
     ):
         """Encode the current image and its prediction into a memory feature."""
         B = current_vision_feats[-1].size(1)  # batch size on this frame
@@ -921,12 +922,17 @@ class SAM2Base(torch.nn.Module):
                 pred_masks_high_res
             )
         # scale the raw mask logits with a temperature before applying sigmoid
-        binarize = self.binarize_mask_from_pts_for_mem_enc and is_mask_from_pts
-        if binarize and not self.training:
+        binarize = self.binarize_mask_from_pts_for_mem_enc and not self.training
+        all_prompted = is_mask_from_pts or (B == 1 and reprompted_obj_idx is not None)
+        if binarize and all_prompted:
             mask_for_mem = (pred_masks_high_res > 0).float()
         else:
             # apply sigmoid on the raw mask logits to turn them into range (0, 1)
             mask_for_mem = torch.sigmoid(pred_masks_high_res)
+            if binarize and reprompted_obj_idx is not None:
+                # Only the corrected object received points. Keep the other
+                # tracking probabilities after resolving overlaps across objects.
+                mask_for_mem[reprompted_obj_idx] = pred_masks_high_res[reprompted_obj_idx] > 0
         # apply scale and bias terms to the sigmoid probabilities
         if self.sigmoid_scale_for_mem_enc != 1.0:
             mask_for_mem = mask_for_mem * self.sigmoid_scale_for_mem_enc

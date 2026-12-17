@@ -107,6 +107,20 @@ class _PendingVideoFrameCommit:
     pred_masks_high_res: torch.Tensor | None
     memory_already_encoded: bool
     reverse: bool
+    alternates: dict[object, "_PendingVideoFrameCommit"] = field(default_factory=dict)
+    reprompted_obj_idx: int | None = None
+
+
+def _memory_before(output_dict, frame_idx: int, reverse: bool):
+    """Return the stored outputs of frames that precede ``frame_idx`` in tracking order."""
+    return {
+        storage_key: {
+            t: out
+            for t, out in outputs.items()
+            if (t > frame_idx if reverse else t < frame_idx)
+        }
+        for storage_key, outputs in output_dict.items()
+    }
 
 
 class SAM2VideoPredictor(SAM2Base):
@@ -1165,6 +1179,176 @@ class SAM2VideoPredictor(SAM2Base):
                 )
 
     @torch.inference_mode()
+    def reprompt_pending_frame(
+        self,
+        inference_state,
+        prediction: VideoFramePrediction,
+        *,
+        obj_id: int,
+        points,
+        labels,
+        normalize_coords: bool = True,
+        use_prev_mask_logits: bool = False,
+    ) -> VideoFramePrediction:
+        """Re-decode the pending frame with sparse points without mutating video state.
+
+        Uses the current frame's cached visual features and only the memories of
+        frames before ``prediction.frame_idx`` in tracking order (later frames
+        when tracking in reverse). Conditioning frames after it are excluded
+        even though ordinary tracking attends to them, so a state without a
+        conditioning frame before the pending frame is rejected.
+        Does not touch ``cond_frame_outputs``, ``point_inputs_per_obj``,
+        ``consolidated_frame_inds``, or ``forward_history_retention``. The returned
+        candidate can be passed to :meth:`commit_video_frame`, or discarded by
+        committing the original ``prediction`` instead. Accepting the candidate
+        applies the model's point-prompt memory policy only to ``obj_id``.
+        The frame remains a non-conditioning frame.
+        """
+        pending = inference_state.get("pending_frame_commit")
+        if not isinstance(pending, _PendingVideoFrameCommit):
+            raise RuntimeError("no video frame is awaiting commit")
+        if pending.token is not prediction._commit_token:
+            raise ValueError("prediction does not match the pending video frame")
+        if pending.frame_idx != prediction.frame_idx:
+            raise ValueError("prediction frame index does not match the pending frame")
+        if pending.object_ids != prediction.object_ids:
+            raise ValueError("prediction object IDs do not match the pending frame")
+        if pending.storage_key != "non_cond_frame_outputs" or pending.memory_already_encoded:
+            raise ValueError("re-prompting is only supported for unencoded non-conditioning frames")
+        if obj_id not in pending.object_ids:
+            raise ValueError(f"object {obj_id} is not present in the pending frame")
+
+        obj_idx = inference_state["obj_id_to_idx"][obj_id]
+        pts = (
+            points.detach().to(dtype=torch.float32)
+            if isinstance(points, torch.Tensor)
+            else torch.as_tensor(points, dtype=torch.float32)
+        )
+        lbls = (
+            labels.detach().to(dtype=torch.int32)
+            if isinstance(labels, torch.Tensor)
+            else torch.as_tensor(labels, dtype=torch.int32)
+        )
+        if pts.ndim != 2 or pts.shape[1] != 2 or pts.shape[0] == 0:
+            raise ValueError("re-prompt points must have nonempty shape [P, 2]")
+        if lbls.ndim != 1 or lbls.shape[0] != pts.shape[0]:
+            raise ValueError("re-prompt labels must have shape [P] matching points")
+        if not bool(torch.isfinite(pts).all()):
+            raise ValueError("re-prompt points must be finite")
+        if not bool(((lbls == 0) | (lbls == 1)).all()):
+            raise ValueError("re-prompt labels must be binary 0 (negative) or 1 (positive)")
+
+        if normalize_coords:
+            video_H = inference_state["video_height"]
+            video_W = inference_state["video_width"]
+            pts = pts / torch.tensor([video_W, video_H], dtype=torch.float32, device=pts.device)
+        pts = (pts * self.image_size).to(inference_state["device"]).unsqueeze(0)
+        lbls = lbls.to(inference_state["device"]).unsqueeze(0)
+        point_inputs = {"point_coords": pts, "point_labels": lbls}
+
+        prev_sam_mask_logits = None
+        if use_prev_mask_logits:
+            stored_masks = pending.current_out.get("pred_masks")
+            if isinstance(stored_masks, torch.Tensor):
+                prev_sam_mask_logits = torch.clamp(
+                    stored_masks[obj_idx : obj_idx + 1].to(
+                        inference_state["device"], non_blocking=True
+                    ),
+                    -32.0,
+                    32.0,
+                )
+
+        batch_size = len(pending.object_ids)
+        memory = _memory_before(
+            inference_state["output_dict"]
+            if batch_size == 1
+            else inference_state["output_dict_per_obj"][obj_idx],
+            pending.frame_idx,
+            pending.reverse,
+        )
+        if not memory["cond_frame_outputs"]:
+            raise ValueError("re-prompting needs a conditioning frame before the pending frame")
+        if batch_size == 1:
+            new_out, pred_masks_gpu = self._run_single_frame_inference(
+                inference_state=inference_state,
+                output_dict=memory,
+                frame_idx=pending.frame_idx,
+                batch_size=1,
+                is_init_cond_frame=False,
+                point_inputs=point_inputs,
+                mask_inputs=None,
+                reverse=pending.reverse,
+                run_mem_encoder=False,
+                prev_sam_mask_logits=prev_sam_mask_logits,
+                prefetch_frame_idx=None,
+                retain_high_res_masks=True,
+            )
+            new_high_res = new_out.pop("pred_masks_high_res")
+            if not isinstance(new_high_res, torch.Tensor):
+                raise TypeError("re-prompted frame is missing high-resolution logits")
+        else:
+            obj_out, obj_pred_masks_gpu = self._run_single_frame_inference(
+                inference_state=inference_state,
+                output_dict=memory,
+                frame_idx=pending.frame_idx,
+                batch_size=1,
+                is_init_cond_frame=False,
+                point_inputs=point_inputs,
+                mask_inputs=None,
+                reverse=pending.reverse,
+                run_mem_encoder=False,
+                prev_sam_mask_logits=prev_sam_mask_logits,
+                prefetch_frame_idx=None,
+                retain_high_res_masks=True,
+            )
+            obj_high_res = obj_out.pop("pred_masks_high_res")
+            if not isinstance(obj_high_res, torch.Tensor) or pending.pred_masks_high_res is None:
+                raise TypeError("re-prompted frame is missing high-resolution logits")
+            new_out = pending.current_out.copy()
+            for key in ("pred_masks", "obj_ptr", "object_score_logits"):
+                base_tensor = new_out[key]
+                updated_slice = obj_out[key]
+                if not isinstance(base_tensor, torch.Tensor) or not isinstance(updated_slice, torch.Tensor):
+                    raise TypeError(f"pending frame has invalid {key} tensor")
+                merged = base_tensor.clone()
+                merged[obj_idx : obj_idx + 1] = updated_slice
+                new_out[key] = merged
+            new_high_res = pending.pred_masks_high_res.clone()
+            new_high_res[obj_idx : obj_idx + 1] = obj_high_res
+            pred_masks_tensor = new_out["pred_masks"]
+            assert isinstance(pred_masks_tensor, torch.Tensor)
+            pred_masks_gpu = pred_masks_tensor.to(inference_state["device"], non_blocking=True)
+            pred_masks_gpu[obj_idx : obj_idx + 1] = obj_pred_masks_gpu
+
+        _, video_res_masks = self._get_orig_video_res_output(
+            inference_state, pred_masks_gpu
+        )
+        object_score_logits = new_out["object_score_logits"]
+        if not isinstance(object_score_logits, torch.Tensor):
+            raise TypeError("re-prompted frame has invalid object-score logits")
+        alt_token = object()
+        alt_pending = _PendingVideoFrameCommit(
+            token=alt_token,
+            frame_idx=pending.frame_idx,
+            object_ids=pending.object_ids,
+            storage_key=pending.storage_key,
+            current_out=new_out,
+            pred_masks_high_res=new_high_res,
+            memory_already_encoded=False,
+            reverse=pending.reverse,
+            reprompted_obj_idx=obj_idx,
+        )
+        pending.alternates[alt_token] = alt_pending
+        return VideoFramePrediction(
+            frame_idx=pending.frame_idx,
+            object_ids=pending.object_ids,
+            mask_logits=video_res_masks,
+            _commit_token=alt_token,
+            memory_mask_logits=new_high_res.clone(),
+            object_score_logits=object_score_logits.clone(),
+        )
+
+    @torch.inference_mode()
     def commit_video_frame(
         self,
         inference_state,
@@ -1191,47 +1375,51 @@ class SAM2VideoPredictor(SAM2Base):
         pending = inference_state.get("pending_frame_commit")
         if not isinstance(pending, _PendingVideoFrameCommit):
             raise RuntimeError("no video frame is awaiting commit")
-        if pending.token is not prediction._commit_token:
+        if pending.token is prediction._commit_token:
+            active = pending
+        elif prediction._commit_token in pending.alternates:
+            active = pending.alternates[prediction._commit_token]
+        else:
             raise ValueError("prediction does not match the pending video frame")
-        if pending.frame_idx != prediction.frame_idx:
+        if active.frame_idx != prediction.frame_idx:
             raise ValueError("prediction frame index does not match the pending frame")
-        if pending.object_ids != prediction.object_ids:
+        if active.object_ids != prediction.object_ids:
             raise ValueError("prediction object IDs do not match the pending frame")
         retention = self._forward_retention(inference_state)
         if retention is not None:
             if retention.policy != self._forward_policy(retention.policy.max_objects):
                 raise RuntimeError("memory selector settings changed after retention was configured")
-            retention.require_next(pending.frame_idx, pending.reverse)
+            retention.require_next(active.frame_idx, active.reverse)
         if adjusted_mask_logits is not None and geometry_mask_delta is not None:
             raise ValueError("legacy replacement and geometry delta are mutually exclusive")
         if not write_memory:
             if adjusted_mask_logits is not None or geometry_mask_delta is not None:
                 raise ValueError("write_memory=False cannot be combined with mask adjustments")
-            if pending.storage_key != "non_cond_frame_outputs" or pending.memory_already_encoded:
+            if active.storage_key != "non_cond_frame_outputs" or active.memory_already_encoded:
                 raise ValueError("write_memory=False is only supported for non-conditioning tracking frames")
             inference_state["select_available_non_cond_memories"] = True
             # Re-tracking can leave memory from an earlier pass on this frame.
             # The caller rejected the frame, so later frames must not read it.
-            inference_state["output_dict"]["non_cond_frame_outputs"].pop(pending.frame_idx, None)
+            inference_state["output_dict"]["non_cond_frame_outputs"].pop(active.frame_idx, None)
             for obj_output_dict in inference_state["output_dict_per_obj"].values():
-                obj_output_dict["non_cond_frame_outputs"].pop(pending.frame_idx, None)
-            inference_state["frames_already_tracked"][pending.frame_idx] = {
-                "reverse": pending.reverse
+                obj_output_dict["non_cond_frame_outputs"].pop(active.frame_idx, None)
+            inference_state["frames_already_tracked"][active.frame_idx] = {
+                "reverse": active.reverse
             }
-            self._retain_forward_history(inference_state, pending.frame_idx)
+            self._retain_forward_history(inference_state, active.frame_idx)
             inference_state["pending_frame_commit"] = None
             return CommittedVideoFrame(
-                frame_idx=pending.frame_idx,
-                object_ids=pending.object_ids,
+                frame_idx=active.frame_idx,
+                object_ids=active.object_ids,
                 mask_logits=prediction.mask_logits,
             )
 
         # Prepare a separate output before encoding. Invalid adjustments or an
         # encoder failure must not mutate the pending prediction's stored masks.
-        current_out = pending.current_out.copy()
+        current_out = active.current_out.copy()
         device = inference_state["device"]
         output_mask_logits = prediction.mask_logits
-        high_res_masks = pending.pred_masks_high_res
+        high_res_masks = active.pred_masks_high_res
         mask_was_adjusted = adjusted_mask_logits is not None
         if adjusted_mask_logits is not None:
             if adjusted_mask_logits.shape != prediction.mask_logits.shape:
@@ -1277,7 +1465,7 @@ class SAM2VideoPredictor(SAM2Base):
             output_mask_logits = adjusted_mask_logits
 
         if geometry_mask_delta is not None:
-            if high_res_masks is None or pending.memory_already_encoded:
+            if high_res_masks is None or active.memory_already_encoded:
                 raise ValueError("geometry requires an unencoded prediction with native logits")
             if geometry_mask_delta.shape != high_res_masks.shape:
                 raise ValueError(
@@ -1301,7 +1489,7 @@ class SAM2VideoPredictor(SAM2Base):
             )):
                 raise ValueError("geometry correction produced nonfinite logits")
 
-        if not pending.memory_already_encoded or mask_was_adjusted:
+        if not active.memory_already_encoded or mask_was_adjusted:
             if high_res_masks is None:
                 raise RuntimeError("pending frame has no mask available for memory encoding")
             object_score_logits = current_out["object_score_logits"]
@@ -1309,27 +1497,28 @@ class SAM2VideoPredictor(SAM2Base):
                 raise TypeError("pending frame has invalid object-score logits")
             profiler = inference_state.get("gpu_stage_profiler")
             profile_context = (
-                profiler.frame(pending.frame_idx, "memory")
+                profiler.frame(active.frame_idx, "memory")
                 if isinstance(profiler, GpuStageProfiler)
                 else contextlib.nullcontext()
             )
             with profile_context:
                 maskmem_features, maskmem_pos_enc = self._run_memory_encoder(
                     inference_state=inference_state,
-                    frame_idx=pending.frame_idx,
-                    batch_size=len(pending.object_ids),
+                    frame_idx=active.frame_idx,
+                    batch_size=len(active.object_ids),
                     high_res_masks=high_res_masks,
                     object_score_logits=object_score_logits.to(
                         device, non_blocking=True
                     ),
                     is_mask_from_pts=(
                         mask_was_adjusted
-                        or pending.storage_key == "cond_frame_outputs"
+                        or active.storage_key == "cond_frame_outputs"
                     ),
+                    reprompted_obj_idx=active.reprompted_obj_idx,
                 )
             current_out["maskmem_features"] = maskmem_features
             current_out["maskmem_pos_enc"] = maskmem_pos_enc
-            if not pending.memory_already_encoded:
+            if not active.memory_already_encoded:
                 # The prediction keeps its score on the compute device until
                 # memory encoding consumes it. Apply the storage policy on commit.
                 current_out["object_score_logits"] = _store_inference_tensor(
@@ -1337,21 +1526,21 @@ class SAM2VideoPredictor(SAM2Base):
                 )
 
         output_dict = inference_state["output_dict"]
-        output_dict[pending.storage_key][pending.frame_idx] = current_out
+        output_dict[active.storage_key][active.frame_idx] = current_out
         self._add_output_per_object(
             inference_state,
-            pending.frame_idx,
+            active.frame_idx,
             current_out,
-            pending.storage_key,
+            active.storage_key,
         )
-        inference_state["frames_already_tracked"][pending.frame_idx] = {
-            "reverse": pending.reverse
+        inference_state["frames_already_tracked"][active.frame_idx] = {
+            "reverse": active.reverse
         }
-        self._retain_forward_history(inference_state, pending.frame_idx)
+        self._retain_forward_history(inference_state, active.frame_idx)
         inference_state["pending_frame_commit"] = None
         return CommittedVideoFrame(
-            frame_idx=pending.frame_idx,
-            object_ids=pending.object_ids,
+            frame_idx=active.frame_idx,
+            object_ids=active.object_ids,
             mask_logits=output_mask_logits,
         )
 
@@ -1727,6 +1916,7 @@ class SAM2VideoPredictor(SAM2Base):
         high_res_masks,
         object_score_logits,
         is_mask_from_pts,
+        reprompted_obj_idx: int | None = None,
     ):
         """
         Run the memory encoder on `high_res_masks`. This is usually after applying
@@ -1743,6 +1933,7 @@ class SAM2VideoPredictor(SAM2Base):
             pred_masks_high_res=high_res_masks,
             object_score_logits=object_score_logits,
             is_mask_from_pts=is_mask_from_pts,
+            reprompted_obj_idx=reprompted_obj_idx,
         )
 
         # optionally offload the output to CPU memory to save GPU space
